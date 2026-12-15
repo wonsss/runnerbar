@@ -4,12 +4,14 @@
 
 macOS menu bar controller for **GitHub self-hosted runners** on your Mac.
 
-RunnerBar watches the runner services and GitHub-side status for each
-repository you register, lets you start/stop/restart them, auto-recovers them
-when they go offline or jobs hang in the queue, and keeps an eye on machine
-health (disk, colima/Docker, AC power policy).
+See what your runners are doing from the menu bar, start, stop and restart them,
+and let RunnerBar bring them back when they go offline. It also keeps an eye on
+the Mac itself: disk space, sleep settings, and colima/Docker.
 
-![The RunnerBar menu bar panel and main window](docs/screenshot.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshot-dark.png">
+  <img alt="The RunnerBar menu bar panel and main window" src="docs/screenshot.png">
+</picture>
 
 ## Features
 
@@ -21,7 +23,7 @@ health (disk, colima/Docker, AC power policy).
   (runner started by RunnerBar in the login session — required for
   jobs that drive the iOS Simulator or other UI; see below).
 - **Replicas** — scale one repo entry to N parallel runner instances sharing
-  the same labels, each in its own directory with its own LaunchAgent.
+  the same labels, each in its own directory.
 - **Watchdog** — detects offline runners and queued-job hangs (jobs whose
   labels match no online runner), restarts with exponential backoff, and
   notifies (macOS notification + optional Slack webhook) only when recovery
@@ -245,7 +247,8 @@ In-app, **Add runner → Install and start** will:
 2. Download the latest official macOS arm64 GitHub Actions runner.
 3. Request a repository registration token through `gh api`.
 4. Run `config.sh` with the supplied runner name and labels.
-5. Install and start the user LaunchAgent service with `svc.sh`.
+5. Install and start the user LaunchAgent service with `svc.sh`, or start the
+   runner directly in `gui` mode.
 6. Save the runner to `~/.runnerbar/config.json`.
 
 Prerequisites:
@@ -262,14 +265,13 @@ To put the runners on a second Mac instead of this one:
    or clone this repo there and build locally. Unsigned app: allow it in
    System Settings → Privacy & Security on first launch.
 2. On that Mac, `gh auth login` with an account that can admin the target
-   repos, then either launch RunnerBar and use
-   **Add runner**, or copy
+   repos, then either use **Add runner** in RunnerBar, or copy
    `scripts/register-repo-runner.sh` and run it per repo — it only needs
    `gh`, `curl`, and `/usr/bin/python3`.
 3. Keep the Mac on AC, disable display sleep while jobs run, and enable
    auto-login + the RunnerBar login agent (`scripts/install-login-agent.sh`)
-   if it must survive reboots — `gui`-mode runners and the dashboard die with
-   the login session otherwise.
+   if it must survive reboots — `gui`-mode runners and RunnerBar itself end
+   with the login session otherwise.
 4. Set the repo's runner variable (e.g. `CI_RUNNER`) to the registered label —
    jobs then route to the new machine without touching workflows again.
 
@@ -304,8 +306,8 @@ It then restarts each runner that is down (and optionally runs `colima start`)
 with exponential backoff (`recoveryBaseDelaySeconds * 2^(attempt-1)`), giving a
 restarted runner a minute to come online. After `recoveryAttempts` failures it
 stops trying and raises one macOS notification and one POST to the Slack
-webhook per outage. Attempts and outcomes since RunnerBar started are listed in the window's
-**Recovery log**.
+webhook per outage. The window's **Recovery log** lists attempts and outcomes
+since RunnerBar started.
 
 It never restarts a runner that is running a job, that you stopped yourself,
 that has `autoRecover: false`, or whose state is unknown because GitHub cannot
@@ -319,8 +321,8 @@ be reached.
   below `diskWarnThresholdPercent`.
 - **Colima**, if installed, with a switch to start or stop it.
 - **Docker** running/stopped status.
-- **Free up space…** runs any combination of: clean each
-  stopped instance's `_work/_temp`, `_work/_tool`, and `node_modules`;
+- **Free up space…** runs any combination of: clean each stopped instance's
+  `_work/_temp`, `_work/_tool`, and `node_modules`;
   `docker system prune -af --volumes`; `supabase stop`;
   `xcrun simctl delete unavailable`.
 
