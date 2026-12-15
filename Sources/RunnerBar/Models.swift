@@ -1,4 +1,3 @@
-import AppKit
 import Foundation
 
 struct GitHubRunnersResponse: Decodable, Sendable {
@@ -83,6 +82,7 @@ struct RunnerRunActivity: Sendable {
     var status: String
     var runnerName: String?
     var htmlURL: String
+    var startedAt: String?
 }
 
 struct RunnerLogEvent: Sendable {
@@ -99,10 +99,24 @@ enum ServiceState: String, Sendable {
     case error = "Error"
 }
 
+/// Whether the configured runner exists where the config says it does.
+enum RegistrationState: Sendable {
+    case registered
+    /// No registered runner in the folder: removed, or moved to another Mac.
+    case missingOnThisMac
+    /// The folder is set up, but GitHub no longer lists the runner.
+    case missingOnGitHub
+}
+
 struct RunnerSnapshot: Sendable {
     var parent: RunnerConfig
     var instance: RunnerInstance
     var serviceState: ServiceState
+    var registration: RegistrationState
+    /// False when GitHub could not be asked, so `githubStatus` says nothing.
+    var githubReachable: Bool
+    /// A job is running on this Mac right now, whatever GitHub says.
+    var runsJobLocally: Bool
     var githubStatus: String?
     var busy: Bool?
     var labels: [String]
@@ -115,7 +129,17 @@ struct RunnerSnapshot: Sendable {
     }
 
     var isBusy: Bool {
-        busy == true
+        busy == true || runsJobLocally
+    }
+
+    /// Restarting kills a running job, and a lost GitHub connection looks the same for a
+    /// perfectly healthy runner, so both count as unclear rather than down.
+    var condition: RunnerCondition {
+        if parent.isUserStopped || !parent.recoversAutomatically || registration != .registered { return .excluded }
+        if isOnline { return .healthy }
+        if isBusy { return .unclear }
+        if !githubReachable && serviceState == .started { return .unclear }
+        return .down
     }
 }
 
@@ -134,21 +158,21 @@ struct MachineHealth: Sendable {
     }
 }
 
-enum WatchdogAlertKind: String, Sendable {
-    case offline
-    case hang
-    case recoveryStarted
-    case recoverySucceeded
-    case recoveryFailed
-}
+/// Something the watchdog saw or did, newest first in its log.
+struct WatchdogEvent: Sendable, Identifiable {
+    enum Kind: Sendable, Equatable {
+        case wentOffline
+        case restarting(attempt: Int, max: Int)
+        case restartFailed(attempt: Int, output: String)
+        case recovered
+        case gaveUp(attempts: Int)
+        case jobStuck(job: String)
+    }
 
-struct WatchdogAlert: Sendable, Identifiable {
-    var id: UUID = UUID()
-    var timestamp: Date
-    var kind: WatchdogAlertKind
-    var instanceID: String?
-    var displayName: String
-    var detail: String
+    var id = UUID()
+    var date = Date()
+    var kind: Kind
+    var name: String
 }
 
 struct QueueHang: Sendable {
@@ -174,58 +198,4 @@ struct PowerSnapshot: Sendable {
 struct ShellResult: Sendable {
     var status: Int32
     var output: String
-}
-
-struct AIHealthReport: Sendable {
-    var status: String
-    var detail: String
-}
-
-struct RunnerFormFields {
-    var displayName: String
-    var owner: String
-    var repo: String
-    var runnerName: String
-    var runnerPath: String
-    var labels: String
-}
-
-@MainActor
-final class RunnerFormController: NSObject {
-    var accepted = false
-    weak var window: NSWindow?
-
-    @objc func accept() {
-        accepted = true
-        NSApp.stopModal()
-        window?.close()
-    }
-
-    @objc func cancel() {
-        accepted = false
-        NSApp.stopModal()
-        window?.close()
-    }
-}
-
-final class RunActionRef: NSObject {
-    let runnerID: String
-    let runID: Int64
-    let url: String
-
-    init(runnerID: String, runID: Int64, url: String) {
-        self.runnerID = runnerID
-        self.runID = runID
-        self.url = url
-    }
-}
-
-final class RunActionButton: NSButton {
-    var actionRef: RunActionRef?
-}
-
-final class FlippedView: NSView {
-    override var isFlipped: Bool {
-        true
-    }
 }

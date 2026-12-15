@@ -5,121 +5,136 @@ struct MonitorReport: Sendable {
     var power: PowerSnapshot
     var health: MachineHealth
     var hangs: [QueueHang]
+    var found: [RunnerConfig]
+}
+
+/// What GitHub says about one repository.
+private struct RepoState {
+    var runners: [GitHubRunner]?
+    var error: String?
+    var activeRuns: [(run: GitHubRun, jobs: [GitHubJob])] = []
+    var fetchedAt = Date()
+
+    var isQuiet: Bool {
+        error == nil && activeRuns.isEmpty && !(runners ?? []).contains(where: \.busy)
+    }
 }
 
 final class RunnerMonitor: @unchecked Sendable {
-    private let configURL: URL
-    /// Supervises `gui`-mode runners (child processes in RunnerBar's GUI session).
+    /// Runs `gui`-mode runners in RunnerBar's GUI session.
     let guiSupervisor = GUIRunnerSupervisor.shared
 
-    init() {
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        configURL = home.appendingPathComponent(".runnerbar/config.json")
-    }
+    /// Reads must never hang a refresh, or the app stops updating for good.
+    private static let readTimeout: TimeInterval = 20
+    /// Quiet repositories are asked less often to stay well under GitHub's hourly limit.
+    private static let quietInterval: TimeInterval = 60
 
-    func loadConfig() -> RunnerBarConfig {
-        if FileManager.default.fileExists(atPath: configURL.path) {
-            do {
-                let data = try Data(contentsOf: configURL)
-                return try JSONDecoder().decode(RunnerBarConfig.self, from: data)
-            } catch {
-                return defaultConfig()
-            }
-        }
+    private let cacheLock = NSLock()
+    private var repoCache: [String: RepoState] = [:]
 
-        let config = defaultConfig()
-        try? saveConfig(config)
-        return config
-    }
-
-    func configPath() -> String {
-        configURL.path
-    }
-
-    func saveConfig(_ config: RunnerBarConfig) throws {
-        try FileManager.default.createDirectory(
-            at: configURL.deletingLastPathComponent(),
-            withIntermediateDirectories: true
-        )
-        let data = try JSONEncoder.prettyPrinted.encode(config)
-        try data.write(to: configURL)
-    }
-
-    func collect(config: RunnerBarConfig) -> MonitorReport {
-        var ghRunnersByRepo: [String: [GitHubRunner]] = [:]
-        var ghRunnersError: [String: String] = [:]
-        var queuedJobsByRepo: [String: [GitHubJob]] = [:]
+    func collect(config: RunnerBarConfig, force: Bool = false) -> MonitorReport {
         var snapshots: [RunnerSnapshot] = []
+        var hangs: [QueueHang] = []
+
+        let byRepo = Dictionary(grouping: config.runners) { "\($0.owner)/\($0.repo)" }
+        var states: [String: RepoState] = [:]
+        for (key, runners) in byRepo {
+            let configured = runners.flatMap { $0.instances() }.filter { RunnerFiles.isConfigured(at: $0.runnerPath) }
+            // Nothing here runs on this Mac: no reason to ask GitHub.
+            guard !configured.isEmpty else { continue }
+            states[key] = repoState(owner: runners[0].owner, repo: runners[0].repo, expected: configured.map(\.runnerName), force: force)
+        }
 
         for runner in config.runners {
-            let repoKey = "\(runner.owner)/\(runner.repo)"
-            if ghRunnersByRepo[repoKey] == nil && ghRunnersError[repoKey] == nil {
-                let resp = fetchGitHubRunners(owner: runner.owner, repo: runner.repo)
-                if let runners = resp.runners {
-                    ghRunnersByRepo[repoKey] = runners
-                } else {
-                    ghRunnersError[repoKey] = resp.error
-                }
-            }
-            if queuedJobsByRepo[repoKey] == nil {
-                queuedJobsByRepo[repoKey] = collectQueuedJobs(owner: runner.owner, repo: runner.repo)
-            }
-
+            let state = states["\(runner.owner)/\(runner.repo)"]
             for instance in runner.instances() {
-                let service = instance.isGUI
-                    ? guiSupervisor.state(instance)
-                    : serviceState(at: instance.runnerPath)
-                let github = ghRunnersByRepo[repoKey]?.first { $0.name == instance.runnerName }
-                let err = ghRunnersError[repoKey]
-                snapshots.append(
-                    RunnerSnapshot(
-                        parent: runner,
-                        instance: instance,
-                        serviceState: service,
-                        githubStatus: github?.status,
-                        busy: github?.busy,
-                        labels: github?.labels.map(\.name) ?? instance.labels,
-                        error: err,
-                        currentRuns: currentRuns(for: instance),
-                        recentEvents: recentEvents(at: instance.runnerPath)
-                    )
-                )
+                snapshots.append(snapshot(runner, instance, state))
             }
         }
 
-        let hangs = computeQueueHangs(snapshots: snapshots, queuedByRepo: queuedJobsByRepo)
+        for (key, state) in states {
+            let mine = snapshots.filter { "\($0.parent.owner)/\($0.parent.repo)" == key && $0.registration == .registered }
+            guard let first = mine.first, let runners = state.runners else { continue }
+            hangs += QueueHangs.compute(
+                owner: first.parent.owner, repo: first.parent.repo,
+                jobs: state.activeRuns.flatMap(\.jobs), ourLabels: mine.map(\.labels), repoRunners: runners
+            )
+        }
+
         return MonitorReport(
             snapshots: snapshots,
             power: powerState(),
             health: machineHealth(),
-            hangs: hangs
+            hangs: hangs,
+            found: RunnerDiscovery.find(known: config.runners).filter { !(config.hiddenRunnerPaths ?? []).contains($0.runnerPath) }
         )
+    }
+
+    private func snapshot(_ runner: RunnerConfig, _ instance: RunnerInstance, _ state: RepoState?) -> RunnerSnapshot {
+        let configured = RunnerFiles.isConfigured(at: instance.runnerPath)
+        let github = configured ? state?.runners?.first { $0.name == instance.runnerName } : nil
+        let registration: RegistrationState = !configured ? .missingOnThisMac
+            : (state?.runners != nil && github == nil) ? .missingOnGitHub : .registered
+        let service: ServiceState = !configured ? .notInstalled
+            : instance.isGUI ? guiSupervisor.state(instance) : serviceState(at: instance.runnerPath)
+        return RunnerSnapshot(
+            parent: runner,
+            instance: instance,
+            serviceState: service,
+            registration: registration,
+            githubReachable: state?.runners != nil,
+            runsJobLocally: configured && RunnerFiles.isRunningJob(at: instance.runnerPath),
+            githubStatus: github?.status,
+            busy: github?.busy,
+            labels: github?.labels.map(\.name) ?? instance.labels,
+            error: configured ? state?.error : nil,
+            currentRuns: configured ? currentRuns(for: instance, in: state) : [],
+            recentEvents: configured ? recentEvents(for: instance) : []
+        )
+    }
+
+    private func repoState(owner: String, repo: String, expected: [String], force: Bool) -> RepoState {
+        let key = "\(owner)/\(repo)"
+        cacheLock.lock()
+        let cached = repoCache[key]
+        cacheLock.unlock()
+        if !force, let cached, cached.isQuiet, Date().timeIntervalSince(cached.fetchedAt) < Self.quietInterval,
+           expected.allSatisfy({ name in cached.runners?.contains { $0.name == name && $0.status == "online" } == true }) {
+            return cached
+        }
+
+        var state = RepoState()
+        let response = fetchGitHubRunners(owner: owner, repo: repo)
+        state.runners = response.runners
+        state.error = response.error
+        if response.error == nil {
+            let runs = workflowRuns(owner: owner, repo: repo, status: "in_progress") + workflowRuns(owner: owner, repo: repo, status: "queued")
+            state.activeRuns = runs.prefix(12).map { ($0, jobs(owner: owner, repo: repo, runID: $0.id)) }
+        }
+        cacheLock.lock()
+        repoCache[key] = state
+        cacheLock.unlock()
+        return state
+    }
+
+    /// True while the runner's processes exist, whichever way it was started.
+    func isRunning(_ instance: RunnerInstance) -> Bool {
+        RunnerFiles.isAlive(at: instance.runnerPath)
+            || (!instance.isGUI && serviceState(at: instance.runnerPath) == .started)
     }
 
     // MARK: - Lifecycle (parent-level — acts on all instances)
 
-    func start(_ runner: RunnerConfig) -> ShellResult {
-        var last = ShellResult(status: 0, output: "")
-        for instance in runner.instances() {
-            last = startInstance(instance)
-        }
-        return last
-    }
+    func start(_ runner: RunnerConfig) -> ShellResult { forEachInstance(of: runner, startInstance) }
+    func stop(_ runner: RunnerConfig) -> ShellResult { forEachInstance(of: runner, stopInstance) }
+    func restart(_ runner: RunnerConfig) -> ShellResult { forEachInstance(of: runner, restartInstance) }
 
-    func stop(_ runner: RunnerConfig) -> ShellResult {
-        var last = ShellResult(status: 0, output: "")
-        for instance in runner.instances() {
-            last = stopInstance(instance)
+    private func forEachInstance(of runner: RunnerConfig, _ action: (RunnerInstance) -> ShellResult) -> ShellResult {
+        let failures = runner.instances().compactMap { instance -> String? in
+            let result = action(instance)
+            return result.status == 0 ? nil : "\(instance.runnerName): \(result.output.trimmingCharacters(in: .whitespacesAndNewlines))"
         }
-        return last
-    }
-
-    func restart(_ runner: RunnerConfig) -> ShellResult {
-        var last = ShellResult(status: 0, output: "")
-        for instance in runner.instances() {
-            last = restartInstance(instance)
-        }
-        return last
+        return ShellResult(status: failures.isEmpty ? 0 : 1, output: failures.joined(separator: "\n\n"))
     }
 
     // MARK: - Per-instance lifecycle
@@ -178,6 +193,7 @@ final class RunnerMonitor: @unchecked Sendable {
         let runnerName = Shell.quote(instance.runnerName)
         let runnerPath = Shell.quote(instance.runnerPath)
         let labels = Shell.quote(instance.labels.joined(separator: ","))
+        let mode = Shell.quote(instance.mode.rawValue)
 
         let script = """
         set -euo pipefail
@@ -187,6 +203,7 @@ final class RunnerMonitor: @unchecked Sendable {
         RUNNER_NAME=\(runnerName)
         RUNNER_DIR=\(runnerPath)
         LABELS=\(labels)
+        MODE=\(mode)
 
         mkdir -p "$RUNNER_DIR"
         cd "$RUNNER_DIR"
@@ -228,6 +245,12 @@ final class RunnerMonitor: @unchecked Sendable {
         PATH=/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
         ENV
 
+        # gui runners are launched by RunnerBar itself, never as a service.
+        if [ "$MODE" = "gui" ]; then
+          echo "Registered $RUNNER_NAME"
+          exit 0
+        fi
+
         ./svc.sh install
 
         # setup-* actions' toolcache is a runner-managed env that overrides
@@ -248,10 +271,16 @@ final class RunnerMonitor: @unchecked Sendable {
         ./svc.sh status
         """
 
-        return Shell.runScript(script)
+        let result = Shell.runScript(script)
+        guard result.status == 0, instance.isGUI else { return result }
+        return guiSupervisor.start(instance)
     }
 
     func removeInstance(_ instance: RunnerInstance) -> ShellResult {
+        if instance.isGUI {
+            let stopped = guiSupervisor.stop(instance)
+            guard stopped.status == 0 else { return stopped }
+        }
         let owner = Shell.quote(instance.owner)
         let repo = Shell.quote(instance.repo)
         let runnerPath = Shell.quote(instance.runnerPath)
@@ -285,25 +314,17 @@ final class RunnerMonitor: @unchecked Sendable {
 
     func machineHealth() -> MachineHealth {
         var disk: (free: Double?, total: Double?, percent: Double?) = (nil, nil, nil)
-        let df = Shell.run(["df", "-k", "/"])
-        if df.status == 0 {
-            let lines = df.output.split(separator: "\n").map(String.init)
-            if lines.count >= 2 {
-                let parts = lines[1].split(whereSeparator: { $0.isWhitespace }).map(String.init)
-                if parts.count >= 4, let used1k = Double(parts[2]), let avail1k = Double(parts[3]) {
-                    let total = used1k + avail1k
-                    let freeGB = avail1k / 1024.0 / 1024.0
-                    let totalGB = total / 1024.0 / 1024.0
-                    let pct = total > 0 ? (avail1k / total) * 100.0 : 0
-                    disk = (freeGB, totalGB, pct)
-                }
-            }
+        // Not `df /`: that is the read-only system volume, so its "used" leaves out all user data.
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        if let volume = try? home.resourceValues(forKeys: [.volumeTotalCapacityKey, .volumeAvailableCapacityKey]),
+           let total = volume.volumeTotalCapacity, let free = volume.volumeAvailableCapacity, total > 0 {
+            disk = (Double(free) / 1e9, Double(total) / 1e9, Double(free) / Double(total) * 100)
         }
 
-        let colimaInstalled = Shell.run(["which", "colima"]).status == 0
+        let colimaInstalled = Shell.run(["which", "colima"], timeout: Self.readTimeout).status == 0
         var colimaRunning: Bool? = nil
         if colimaInstalled {
-            let result = Shell.run(["colima", "status"])
+            let result = Shell.run(["colima", "status"], timeout: Self.readTimeout)
             if result.status == 0 {
                 colimaRunning = result.output.localizedCaseInsensitiveContains("running")
             } else {
@@ -311,7 +332,7 @@ final class RunnerMonitor: @unchecked Sendable {
             }
         }
 
-        let dockerInfo = Shell.run(["docker", "info"])
+        let dockerInfo = Shell.run(["docker", "info"], timeout: Self.readTimeout)
         let dockerRunning = dockerInfo.status == 0 ? true : (dockerInfo.output.isEmpty ? nil : false)
 
         return MachineHealth(
@@ -323,6 +344,13 @@ final class RunnerMonitor: @unchecked Sendable {
             dockerRunning: dockerRunning,
             error: nil
         )
+    }
+
+    func startColimaIfStopped() -> ShellResult? {
+        guard Shell.run(["which", "colima"], timeout: Self.readTimeout).status == 0,
+              Shell.run(["colima", "status"], timeout: Self.readTimeout).status != 0
+        else { return nil }
+        return startColima()
     }
 
     func startColima() -> ShellResult {
@@ -362,8 +390,8 @@ final class RunnerMonitor: @unchecked Sendable {
     // MARK: - Internal helpers
 
     private func fetchGitHubRunners(owner: String, repo: String) -> (runners: [GitHubRunner]?, error: String?) {
-        let path = "repos/\(owner)/\(repo)/actions/runners"
-        let result = Shell.run(["gh", "api", path])
+        let path = "repos/\(owner)/\(repo)/actions/runners?per_page=100"
+        let result = Shell.run(["gh", "api", path], timeout: Self.readTimeout)
         if result.status != 0 {
             return (nil, result.output.trimmingCharacters(in: .whitespacesAndNewlines))
         }
@@ -375,51 +403,8 @@ final class RunnerMonitor: @unchecked Sendable {
         }
     }
 
-    private func collectQueuedJobs(owner: String, repo: String) -> [GitHubJob] {
-        let runs = workflowRuns(owner: owner, repo: repo, status: "queued")
-        var jobs: [GitHubJob] = []
-        for run in runs.prefix(10) {
-            jobs.append(contentsOf: self.jobs(owner: owner, repo: repo, runID: run.id))
-        }
-        return jobs.filter { $0.status == "queued" }
-    }
-
-    private func computeQueueHangs(snapshots: [RunnerSnapshot], queuedByRepo: [String: [GitHubJob]]) -> [QueueHang] {
-        var hangs: [QueueHang] = []
-        for (repoKey, jobs) in queuedByRepo {
-            let parts = repoKey.split(separator: "/").map(String.init)
-            guard parts.count == 2 else { continue }
-            let owner = parts[0]
-            let repo = parts[1]
-
-            let onlineInstancesInRepo = snapshots.filter {
-                $0.parent.owner == owner && $0.parent.repo == repo && $0.isOnline
-            }
-
-            for job in jobs {
-                guard let labels = job.labels, !labels.isEmpty else { continue }
-                let matching = onlineInstancesInRepo.contains { snap in
-                    Set(labels).isSubset(of: Set(snap.labels))
-                }
-                if !matching {
-                    hangs.append(
-                        QueueHang(
-                            owner: owner,
-                            repo: repo,
-                            labels: labels,
-                            jobName: job.name,
-                            runID: job.runID ?? 0,
-                            htmlURL: job.htmlURL
-                        )
-                    )
-                }
-            }
-        }
-        return hangs
-    }
-
     private func serviceState(at runnerPath: String) -> ServiceState {
-        let result = Shell.run(["./svc.sh", "status"], cwd: runnerPath)
+        let result = Shell.run(["./svc.sh", "status"], cwd: runnerPath, timeout: Self.readTimeout)
         if result.status != 0 {
             return .error
         }
@@ -435,51 +420,25 @@ final class RunnerMonitor: @unchecked Sendable {
         return .error
     }
 
-    private func currentRuns(for instance: RunnerInstance) -> [RunnerRunActivity] {
-        let inProgress = workflowRuns(owner: instance.owner, repo: instance.repo, status: "in_progress")
-        let queued = workflowRuns(owner: instance.owner, repo: instance.repo, status: "queued")
-        let runs = Array((inProgress + queued).prefix(12))
-        var activities: [RunnerRunActivity] = []
-
-        for run in runs {
-            let jobs = jobs(owner: instance.owner, repo: instance.repo, runID: run.id)
-            let matchingJobs = jobs.filter { job in
-                if let runnerName = job.runnerName {
-                    return runnerName == instance.runnerName
-                }
-                // For queued runs without an assigned runner yet, attribute to the instance
-                // only if the job's labels are satisfied by this instance's labels.
-                if run.status == "queued" {
-                    if let labels = job.labels, !labels.isEmpty {
-                        return Set(labels).isSubset(of: Set(instance.labels))
-                    }
-                    return true
-                }
-                return false
-            }
-
-            if matchingJobs.isEmpty, run.status == "queued" {
-                // Skip — hang detection surfaces this at the repo level.
-                continue
-            } else {
-                activities.append(contentsOf: matchingJobs.map { job in
-                    RunnerRunActivity(
-                        runID: run.id,
-                        runName: run.displayTitle ?? run.name ?? "Workflow run",
-                        jobName: job.name,
-                        status: job.status,
-                        runnerName: job.runnerName,
-                        htmlURL: job.htmlURL ?? run.htmlURL
-                    )
-                })
+    private func currentRuns(for instance: RunnerInstance, in state: RepoState?) -> [RunnerRunActivity] {
+        (state?.activeRuns ?? []).flatMap { run, jobs in
+            jobs.filter { $0.status == "in_progress" && $0.runnerName == instance.runnerName }.map { job in
+                RunnerRunActivity(
+                    runID: run.id,
+                    runName: run.displayTitle ?? run.name ?? "Workflow run",
+                    jobName: job.name,
+                    status: job.status,
+                    runnerName: job.runnerName,
+                    htmlURL: job.htmlURL ?? run.htmlURL,
+                    startedAt: job.startedAt
+                )
             }
         }
-
-        return Array(activities.prefix(8))
     }
 
+    // Parameters go in the URL: `gh api -f` would silently turn the request into a POST.
     private func workflowRuns(owner: String, repo: String, status: String) -> [GitHubRun] {
-        let result = Shell.run(["gh", "api", "repos/\(owner)/\(repo)/actions/runs", "-f", "status=\(status)", "-f", "per_page=10"])
+        let result = Shell.run(["gh", "api", "repos/\(owner)/\(repo)/actions/runs?status=\(status)&per_page=10"], timeout: Self.readTimeout)
         guard result.status == 0 else { return [] }
         do {
             return try JSONDecoder().decode(GitHubRunsResponse.self, from: Data(result.output.utf8)).workflowRuns
@@ -489,7 +448,7 @@ final class RunnerMonitor: @unchecked Sendable {
     }
 
     private func jobs(owner: String, repo: String, runID: Int64) -> [GitHubJob] {
-        let result = Shell.run(["gh", "api", "repos/\(owner)/\(repo)/actions/runs/\(runID)/jobs", "-f", "per_page=100"])
+        let result = Shell.run(["gh", "api", "repos/\(owner)/\(repo)/actions/runs/\(runID)/jobs?per_page=100"], timeout: Self.readTimeout)
         guard result.status == 0 else { return [] }
         do {
             return try JSONDecoder().decode(GitHubJobsResponse.self, from: Data(result.output.utf8)).jobs
@@ -498,17 +457,19 @@ final class RunnerMonitor: @unchecked Sendable {
         }
     }
 
-    private func recentEvents(at runnerPath: String) -> [RunnerLogEvent] {
-        guard let logPath = serviceStdoutLogPath(at: runnerPath) else {
+    /// Oldest first.
+    private func recentEvents(for instance: RunnerInstance) -> [RunnerLogEvent] {
+        let path = instance.isGUI ? GUIRunnerSupervisor.logPath(for: instance.runnerPath) : serviceStdoutLogPath(at: instance.runnerPath)
+        guard let logPath = path else {
             return []
         }
-        let result = Shell.run(["tail", "-n", "160", logPath])
+        let result = Shell.run(["tail", "-n", "160", logPath], timeout: Self.readTimeout)
         guard result.status == 0 else { return [] }
         let events = result.output
             .split(separator: "\n")
             .map(String.init)
             .compactMap(parseRunnerEvent)
-        return Array(events.suffix(8).reversed())
+        return Array(events.suffix(24))
     }
 
     private func parseRunnerEvent(_ line: String) -> RunnerLogEvent? {
@@ -555,7 +516,7 @@ final class RunnerMonitor: @unchecked Sendable {
     }
 
     private func powerState() -> PowerSnapshot {
-        let result = Shell.run(["pmset", "-g", "custom"])
+        let result = Shell.run(["pmset", "-g", "custom"], timeout: Self.readTimeout)
         guard result.status == 0 else {
             return PowerSnapshot(acSleep: nil, acDisplaySleep: nil, acDiskSleep: nil, acWakeOnNetwork: nil)
         }
@@ -584,19 +545,6 @@ final class RunnerMonitor: @unchecked Sendable {
             acDisplaySleep: values["displaysleep"],
             acDiskSleep: values["disksleep"],
             acWakeOnNetwork: values["womp"]
-        )
-    }
-
-    private func defaultConfig() -> RunnerBarConfig {
-        RunnerBarConfig(
-            language: AppLanguage.english.rawValue,
-            defaultAIProvider: AIProvider.codex.rawValue,
-            aiProviderFallbackOrder: AIProvider.allCases.map(\.rawValue),
-            refreshIntervalSeconds: 20,
-            runners: [],
-            slackWebhookURL: nil,
-            watchdog: WatchdogConfig.defaults,
-            diskWarnThresholdPercent: 15
         )
     }
 }

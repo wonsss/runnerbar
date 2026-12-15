@@ -4,9 +4,8 @@ import UserNotifications
 @MainActor
 final class Watchdog {
     private let monitor: RunnerMonitor
-    private var failureCounts: [String: Int] = [:]
-    private var inRecovery: Set<String> = []
-    private(set) var log: [WatchdogAlert] = []
+    private var tracker = RecoveryTracker()
+    private(set) var log: [WatchdogEvent] = []
     var onChange: (@MainActor () -> Void)?
 
     init(monitor: RunnerMonitor) {
@@ -14,128 +13,86 @@ final class Watchdog {
     }
 
     func requestNotificationPermission() {
+        // Asking without an app bundle (`swift run`) crashes.
+        guard Bundle.main.bundleIdentifier != nil else { return }
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { @Sendable _, _ in }
     }
 
-    func evaluate(report: MonitorReport, config: RunnerBarConfig) {
-        guard config.effectiveWatchdog.isEnabled else { return }
-        let cfg = config.effectiveWatchdog
-        let slack = config.slackWebhookURL
+    /// `skipping`: instances the user just started or restarted, which need a moment to connect.
+    func evaluate(report: MonitorReport, config: RunnerBarConfig, skipping: Set<String> = []) {
+        let settings = config.effectiveWatchdog
+        guard settings.isEnabled else { return }
+        let hungLabels = report.hangs.map { QueueHangs.normalized($0.labels) }
 
-        // Identify which label groups are currently hung (jobs queued, 0 matching online runner).
-        let hungLabelSets: [Set<String>] = report.hangs.map { Set($0.labels) }
-
-        for snapshot in report.snapshots {
+        for snapshot in report.snapshots where !skipping.contains(snapshot.instance.instanceID) {
             let id = snapshot.instance.instanceID
-            let healthy = snapshot.isOnline
-            if healthy {
-                if failureCounts[id, default: 0] > 0 {
-                    failureCounts[id] = 0
-                    appendAlert(.recoverySucceeded, instanceID: id, displayName: snapshot.instance.displayName,
-                                detail: "runner is online again")
+            let name = snapshot.instance.displayName
+            let mine = QueueHangs.normalized(snapshot.labels)
+            let urgent = hungLabels.contains { $0.isSubset(of: mine) }
+
+            switch tracker.observe(id, snapshot.condition, maxAttempts: settings.maxAttempts, urgent: urgent) {
+            case .nothing:
+                break
+            case .reportDown:
+                record(.wentOffline, name)
+            case .reportRecovered:
+                record(.recovered, name)
+            case .restart(let attempt):
+                startRecovery(snapshot.instance, attempt: attempt, settings: settings)
+            case .giveUp:
+                record(.gaveUp(attempts: settings.maxAttempts), name)
+                let title = L("\(name) 러너가 꺼져 있어요", "\(name) is offline")
+                let body = L("\(settings.maxAttempts)번 다시 시작했지만 연결되지 않았어요. 직접 확인해 주세요.",
+                             "Still offline after \(settings.maxAttempts) restarts. Please check it.")
+                notify(title: title, body: body)
+                if let slack = config.slackWebhookURL {
+                    postSlack(url: slack, text: ":rotating_light: RunnerBar: \(title) \(body)")
                 }
-                continue
             }
-
-            // Instance is unhealthy. Skip if recovery is already in flight.
-            if inRecovery.contains(id) { continue }
-
-            failureCounts[id, default: 0] += 1
-            let count = failureCounts[id] ?? 0
-
-            // Is this instance part of a hung label group? If so escalate faster.
-            let myLabels = Set(snapshot.instance.labels)
-            let isInHungGroup = hungLabelSets.contains { !$0.isEmpty && $0.isSubset(of: myLabels) }
-
-            if count == 1 && !isInHungGroup {
-                appendAlert(.offline, instanceID: id, displayName: snapshot.instance.displayName,
-                            detail: "service=\(snapshot.serviceState.rawValue) github=\(snapshot.githubStatus ?? "unknown")")
-                continue
-            }
-
-            // First failure in a hung group, or 2+ failures otherwise → start recovery.
-            let attempt = max(1, count - (isInHungGroup ? 0 : 1))
-            guard attempt <= cfg.maxAttempts else {
-                appendAlert(.recoveryFailed, instanceID: id, displayName: snapshot.instance.displayName,
-                            detail: "exhausted \(cfg.maxAttempts) attempts")
-                notify(title: "RunnerBar: \(snapshot.instance.displayName) is offline",
-                       body: "Recovery failed after \(cfg.maxAttempts) attempts.")
-                if let slack { postSlack(url: slack, text: ":rotating_light: RunnerBar: \(snapshot.instance.displayName) recovery failed after \(cfg.maxAttempts) attempts.") }
-                continue
-            }
-            startRecovery(snapshot: snapshot, attempt: attempt, config: cfg, slack: slack)
         }
 
-        // Hang alerts at the repo/label-group level (separate from instance log)
         for hang in report.hangs {
-            let label = "\(hang.owner)/\(hang.repo)"
-            let detail = "labels=[\(hang.labels.joined(separator: ","))] job=\(hang.jobName)"
-            if !log.contains(where: {
-                $0.kind == .hang && $0.displayName == label && $0.detail == detail
-                && Date().timeIntervalSince($0.timestamp) < 120
-            }) {
-                appendAlert(.hang, instanceID: nil, displayName: label, detail: detail)
-            }
+            let name = "\(hang.owner)/\(hang.repo)"
+            let kind = WatchdogEvent.Kind.jobStuck(job: hang.jobName)
+            if !log.contains(where: { $0.kind == kind && $0.name == name }) { record(kind, name) }
         }
     }
 
-    var hasActiveAlert: Bool {
-        for alert in log.prefix(10) {
-            switch alert.kind {
-            case .offline, .hang, .recoveryFailed:
-                if Date().timeIntervalSince(alert.timestamp) < 300 { return true }
-            default: continue
-            }
-        }
-        return false
+    /// The user took over (start/stop/restart): drop pending restarts and start counting afresh.
+    func reset(_ instances: [RunnerInstance]) {
+        for instance in instances { tracker.reset(instance.instanceID) }
     }
 
-    private func startRecovery(snapshot: RunnerSnapshot, attempt: Int, config: WatchdogConfig, slack: String?) {
-        let id = snapshot.instance.instanceID
-        inRecovery.insert(id)
-        let instance = snapshot.instance
-        let delay = pow(2.0, Double(max(0, attempt - 1))) * config.baseDelay
-        appendAlert(.recoveryStarted, instanceID: id, displayName: instance.displayName,
-                    detail: "attempt \(attempt)/\(config.maxAttempts) in \(Int(delay))s")
+    func hasGivenUp(_ instance: RunnerInstance) -> Bool { tracker.hasGivenUp(instance.instanceID) }
+    func restartAttempt(_ instance: RunnerInstance) -> Int? { tracker.restartAttempt(instance.instanceID) }
 
-        let shouldStartColima = config.shouldStartColima
+    private func startRecovery(_ instance: RunnerInstance, attempt: Int, settings: WatchdogConfig) {
+        let id = instance.instanceID
+        let delay = pow(2.0, Double(attempt - 1)) * settings.baseDelay
+        record(.restarting(attempt: attempt, max: settings.maxAttempts), instance.displayName)
+
         let monitor = monitor
-        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + delay) { [weak self] in
-            if shouldStartColima {
-                _ = monitor.startColima()
+        let startsColima = settings.shouldStartColima
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            guard let self, self.tracker.isRestarting(id, attempt: attempt) else { return }
+            let result = await inBackground {
+                if startsColima { _ = monitor.startColimaIfStopped() }
+                return monitor.restartInstance(instance)
             }
-            let result = monitor.restartInstance(instance)
-            Task { @MainActor in
-                guard let self else { return }
-                self.inRecovery.remove(id)
-                if result.status == 0 {
-                    self.appendAlert(.recoveryStarted, instanceID: id, displayName: instance.displayName,
-                                     detail: "restart command exited 0 — waiting for next refresh to confirm")
-                } else if attempt >= config.maxAttempts {
-                    self.appendAlert(.recoveryFailed, instanceID: id, displayName: instance.displayName,
-                                     detail: "attempt \(attempt) failed: \(self.summarize(result.output))")
-                    self.notify(title: "RunnerBar: \(instance.displayName) recovery failed",
-                                body: "All \(config.maxAttempts) attempts failed.")
-                    if let slack { self.postSlack(url: slack, text: ":rotating_light: RunnerBar: \(instance.displayName) recovery failed after \(config.maxAttempts) attempts.") }
-                } else {
-                    self.appendAlert(.recoveryFailed, instanceID: id, displayName: instance.displayName,
-                                     detail: "attempt \(attempt) failed: \(self.summarize(result.output))")
-                }
+            guard self.tracker.isRestarting(id, attempt: attempt) else { return }
+            self.tracker.restartFinished(id, attempt: attempt)
+            if result.status != 0 {
+                let output = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
+                self.record(.restartFailed(attempt: attempt, output: String(output.prefix(160))), instance.displayName)
             }
         }
     }
 
-    private func appendAlert(_ kind: WatchdogAlertKind, instanceID: String?, displayName: String, detail: String) {
-        let alert = WatchdogAlert(timestamp: Date(), kind: kind, instanceID: instanceID, displayName: displayName, detail: detail)
-        log.insert(alert, at: 0)
-        if log.count > 30 { log.removeLast() }
+    private func record(_ kind: WatchdogEvent.Kind, _ name: String) {
+        log.insert(WatchdogEvent(kind: kind, name: name), at: 0)
+        if log.count > 100 { log.removeLast() }
         onChange?()
-    }
-
-    private func summarize(_ output: String) -> String {
-        let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty { return "(no output)" }
-        return String(trimmed.prefix(160))
     }
 
     private func notify(title: String, body: String) {
@@ -144,6 +101,7 @@ final class Watchdog {
         content.body = body
         content.sound = .default
         let req = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
+        guard Bundle.main.bundleIdentifier != nil else { return }
         UNUserNotificationCenter.current().add(req) { @Sendable _ in }
     }
 

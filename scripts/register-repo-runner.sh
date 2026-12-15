@@ -13,7 +13,7 @@
 #   --mode MODE        service | gui             (default: service)
 #
 # service mode installs per-instance LaunchAgents via svc.sh; gui mode only
-# configures the runners — RunnerBar itself spawns ./run.sh as its child
+# configures the runners — RunnerBar itself starts ./run.sh
 # (required for jobs that drive the iOS Simulator).
 #
 # Each instance also gets an .env file pinning a usable PATH — LaunchAgent
@@ -185,5 +185,5 @@ PY
 echo
 echo "Done. Workflows can target these runners with runs-on labels: $LABELS"
 if [ "$MODE" = "gui" ]; then
-  echo "gui mode: runners start only while RunnerBar is running."
+  echo "gui mode: RunnerBar starts the runners; open it if it is not running."
 fi

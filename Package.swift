@@ -14,6 +14,11 @@ let package = Package(
         .executableTarget(
             name: "RunnerBar",
             path: "Sources/RunnerBar"
+        ),
+        .testTarget(
+            name: "RunnerBarTests",
+            dependencies: ["RunnerBar"],
+            path: "Tests/RunnerBarTests"
         )
     ]
 )

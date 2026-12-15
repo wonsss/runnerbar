@@ -4,29 +4,32 @@
 
 macOS menu bar controller for **GitHub self-hosted runners** on your Mac.
 
-RunnerBar watches the runner services and GitHub-side status for each
-repository you register, lets you start/stop/restart them, auto-recovers them
-when they go offline or jobs hang in the queue, and keeps an eye on machine
-health (disk, colima/Docker, AC power policy).
+See what your runners are doing from the menu bar, start, stop and restart them,
+and let RunnerBar bring them back when they go offline. It also keeps an eye on
+the Mac itself: disk space, sleep settings, and colima/Docker.
 
-![RunnerBar dashboard](docs/screenshot.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshot-dark.png">
+  <img alt="The RunnerBar menu bar panel and main window" src="docs/screenshot.png">
+</picture>
 
 ## Features
 
-- **Per-repo runner dashboard** — online/busy status from `gh api`, local
-  `svc.sh` service state, queued/in-progress workflow runs, and recent runner
-  log events. Cancel active runs inline.
+- **Menu bar panel** — what is running, for how long, and which runner needs
+  you. The icon shows the number of running jobs, and turns red on trouble.
+- **Main window** — per runner: current jobs (open or cancel them), recent jobs
+  with their result and duration, and its settings.
 - **Two runner modes** — `service` (GitHub `svc.sh` LaunchAgent) and `gui`
-  (runner spawned as a RunnerBar child in the login session — required for
+  (runner started by RunnerBar in the login session — required for
   jobs that drive the iOS Simulator or other UI; see below).
 - **Replicas** — scale one repo entry to N parallel runner instances sharing
-  the same labels, each in its own directory with its own LaunchAgent.
+  the same labels, each in its own directory.
 - **Watchdog** — detects offline runners and queued-job hangs (jobs whose
   labels match no online runner), restarts with exponential backoff, and
   notifies (macOS notification + optional Slack webhook) only when recovery
   fails.
 - **Machine health** — disk-free gauge with warning threshold, colima/Docker
-  status, and a cleanup sheet (`_work` dirs, `docker system prune`,
+  status, and cleanup (`_work` dirs, `docker system prune`,
   `supabase stop`, unavailable simulators).
 - **Power policy** — apply a runner-friendly AC power policy or restore
   macOS defaults from the app (administrator prompt).
@@ -77,8 +80,8 @@ scripts/uninstall-login-agent.sh    # removes it
 
 ## Quick start
 
-1. Register runners for your repositories — either from the menu
-   (**RunnerBar → Register New GitHub Runner...**) or headless:
+1. Register runners for your repositories — either in the app (**Add runner**,
+   then pick a repository) or headless:
 
    ```bash
    ./runnerbar add                          # interactive; run inside the repo's checkout
@@ -94,7 +97,8 @@ scripts/uninstall-login-agent.sh    # removes it
    `runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}` and set `CI_RUNNER` to
    your label to move jobs onto this Mac without touching workflows.
 
-3. Open the RunnerBar menu item to monitor and control everything.
+3. Click the menu bar icon to see what is running. **Open RunnerBar** shows the
+   rest.
 
 ## `runnerbar` CLI
 
@@ -108,7 +112,8 @@ The `runnerbar` script at the repo root is the headless administration path:
 ./runnerbar config                   # print ~/.runnerbar/config.json
 ```
 
-`RUNNERBAR_CONFIG` overrides the config path for all commands and scripts.
+`RUNNERBAR_CONFIG` overrides the config path for the app and all commands and
+scripts.
 
 ## Configuration
 
@@ -121,10 +126,16 @@ directory:
 ~/actions-runners/other-repo
 ```
 
-In-app editing: **RunnerBar → Config Settings...** exposes refresh interval,
-disk warning threshold, Slack webhook, and the watchdog toggle.
-**Add Existing Runner Config...** adds an already-registered runner;
-the GitHub runner name shown in repo settings is the `runnerName` value.
+RunnerBar picks up edits to the file on its next refresh, so there is no need
+to restart it. If the file cannot be read (a typo, for example), RunnerBar keeps
+the last good config, says so in the panel, and saves nothing until you fix it.
+
+Runners found in `~/actions-runners` that have no entry yet are offered with an
+**Add** button; right-click one in the window to hide it. For a runner installed
+elsewhere, use **Add runner → Add an installed runner…** and pick its folder.
+
+**Settings** (the gear) covers language, refresh interval, disk warning,
+auto-recovery, Slack webhook, and the AI provider.
 
 The full schema (all fields optional except `runners`):
 
@@ -151,11 +162,16 @@ The full schema (all fields optional except `runners`):
       "runnerName": "macbook-ci-runner",
       "runnerPath": "/Users/you/actions-runners/my-repo",
       "labels": ["my-repo-runner"],
-      "replicas": 1
+      "replicas": 1,
+      "autoRecover": true
     }
   ]
 }
 ```
+
+`autoRecover: false` keeps the watchdog from restarting that runner. RunnerBar
+itself writes `userStopped: true` when you stop a runner in the app, so that it
+stays stopped until you start it again.
 
 > Keep `~/.runnerbar/config.json` private — `slackWebhookURL` is a secret
 > anyone can post to, and the file lists your runner names/paths.
@@ -167,15 +183,15 @@ Each runner entry takes an optional `"mode"`:
 | mode | how it runs | use when |
 |------|-------------|----------|
 | `"service"` (default) | GitHub's `svc.sh` LaunchAgent | normal CI; robust & independent of RunnerBar |
-| `"gui"` | RunnerBar launches `./run.sh` as its **own child process** | jobs that drive the **iOS Simulator / UI** (Maestro, `xcrun simctl`, dev-client) |
+| `"gui"` | RunnerBar launches `./run.sh` itself, in the login session | jobs that drive the **iOS Simulator / UI** (Maestro, `xcrun simctl`, dev-client) |
 
 Why `gui` matters: RunnerBar is a menu-bar app, so it runs in the logged-in
-**GUI (Aqua) session**. A child process it spawns inherits that session. A
+**GUI (Aqua) session**. A process it starts inherits that session. A
 `svc.sh` LaunchAgent instead runs in a **background launchd session with no
 GUI** — there, Simulator apps mis-initialize (e.g. React Native New
 Architecture TurboModules fail to register → the app crashes with
 `'RNGoogleSignin' could not be found`), so simulator smoke/E2E jobs always
-fail. Running the runner as a RunnerBar child fixes this.
+fail. Starting the runner from RunnerBar fixes this.
 
 ```jsonc
 {
@@ -184,26 +200,27 @@ fail. Running the runner as a RunnerBar child fixes this.
   "runnerPath": "/Users/you/actions-runners/my-repo",
   "labels": ["my-repo-runner"],
   "replicas": 4,
-  "mode": "gui"          // all 4 replicas run as RunnerBar children in the GUI session
+  "mode": "gui"          // RunnerBar starts all 4 replicas in the GUI session
 }
 ```
 
 Trade-off & requirements for `gui` mode:
 
-- The runner is tied to RunnerBar's lifecycle — it **stops when RunnerBar
-  quits** (RunnerBar stops them cleanly via SIGINT on exit). For unattended
-  operation, enable **auto-login** so RunnerBar (its login agent) starts in
-  the GUI session after a reboot.
+- The runner **keeps running when RunnerBar quits**, so updating or restarting
+  RunnerBar does not cut off a job; the next launch finds it again. Use
+  **Stop** to stop it.
+- Only RunnerBar starts it after a reboot. For unattended operation, enable
+  **auto-login** so RunnerBar (its login agent) starts in the GUI session.
 - Keep the Mac awake and **don't let the screen lock** (a locked Aqua session
-  blocks Simulator UI). RunnerBar already manages the AC power policy from
-  the dashboard.
-- Replicas are supported: every replica of a `gui` runner is launched as its
-  own child (per-instance log at `<runnerPath>/_diag/runnerbar-gui.log`).
+  blocks Simulator UI). **This Mac → Stay awake on power** takes care of the
+  first part.
+- Replicas are supported: every replica of a `gui` runner is started
+  separately (per-instance log at `<runnerPath>/_diag/runnerbar-gui.log`).
 
 ## Headless registration (multi-repo onboarding)
 
 `scripts/register-repo-runner.sh` performs the same steps as
-`Register New GitHub Runner...` non-interactively — useful when onboarding
+**Add runner** non-interactively — useful when onboarding
 several repositories or when an agent/SSH session drives the setup:
 
 ```bash
@@ -219,18 +236,19 @@ replica (directories `<dir>`, `<dir>-2`, …), writes each instance's `.env`
 with a Homebrew-aware `PATH` (LaunchAgent sessions otherwise get launchd's
 minimal PATH and steps cannot find `gh`, `rg`, …), installs `svc.sh`
 LaunchAgents in `service` mode, and merges the entry into
-`~/.runnerbar/config.json`. If RunnerBar is running while the script runs,
-restart it so it reloads the config.
+`~/.runnerbar/config.json`. A running RunnerBar picks up the new entry on its
+next refresh.
 
 ## Registering more repositories
 
-In-app: **RunnerBar → Register New GitHub Runner...** will:
+In-app, **Add runner → Install and start** will:
 
 1. Create the local runner directory.
 2. Download the latest official macOS arm64 GitHub Actions runner.
 3. Request a repository registration token through `gh api`.
 4. Run `config.sh` with the supplied runner name and labels.
-5. Install and start the user LaunchAgent service with `svc.sh`.
+5. Install and start the user LaunchAgent service with `svc.sh`, or start the
+   runner directly in `gui` mode.
 6. Save the runner to `~/.runnerbar/config.json`.
 
 Prerequisites:
@@ -247,21 +265,20 @@ To put the runners on a second Mac instead of this one:
    or clone this repo there and build locally. Unsigned app: allow it in
    System Settings → Privacy & Security on first launch.
 2. On that Mac, `gh auth login` with an account that can admin the target
-   repos, then either launch RunnerBar and use
-   `Register New GitHub Runner...`, or copy
+   repos, then either use **Add runner** in RunnerBar, or copy
    `scripts/register-repo-runner.sh` and run it per repo — it only needs
    `gh`, `curl`, and `/usr/bin/python3`.
 3. Keep the Mac on AC, disable display sleep while jobs run, and enable
    auto-login + the RunnerBar login agent (`scripts/install-login-agent.sh`)
-   if it must survive reboots — `gui`-mode runners and the dashboard die with
-   the login session otherwise.
+   if it must survive reboots — `gui`-mode runners and RunnerBar itself end
+   with the login session otherwise.
 4. Set the repo's runner variable (e.g. `CI_RUNNER`) to the registered label —
    jobs then route to the new machine without touching workflows again.
 
 ## Replicas
 
-Set `"replicas": N` on a runner entry (or use **Scale Up / Scale Down** in the
-runner submenu) to run N parallel instances of the same runner sharing the
+Set `"replicas": N` on a runner entry (or use **Runner count → Change** in the
+window) to run N parallel instances of the same runner sharing the
 same labels. RunnerBar derives instance directories by suffix:
 
 ```text
@@ -272,41 +289,46 @@ same labels. RunnerBar derives instance directories by suffix:
 
 Runner names are derived the same way (`<runnerName>-2`, `<runnerName>-3`).
 Each replica is registered with its own GitHub runner record and LaunchAgent.
-The dashboard groups replicas under a single Label Group card showing
-`online / total` and `busy`.
+The app shows them as one runner with a square per replica.
 
 ## Watchdog
 
 The watchdog runs on each refresh tick. It detects:
 
 1. **Offline runner** — a configured runner instance whose local service is
-   not `Started` or whose GitHub status is not `online`.
+   not `Started` or whose GitHub status is not `online`, on two refreshes in a
+   row.
 2. **Queue hang** — a repo has GitHub Actions jobs `queued` whose `labels`
-   match no currently online runner instance in that repo.
+   only runners on this Mac could take, and no runner of that repo is online to
+   take them.
 
-When either condition is detected, the watchdog tries `svc.sh restart` (and
-optionally `colima start`) for each affected instance with exponential
-backoff (`recoveryBaseDelaySeconds * 2^(attempt-1)`). Only after
-`recoveryAttempts` consecutive failures does it raise a macOS notification
-and POST to the Slack webhook. All attempts and outcomes are visible in the
-dashboard's **Watchdog Log** card.
+It then restarts each runner that is down (and optionally runs `colima start`)
+with exponential backoff (`recoveryBaseDelaySeconds * 2^(attempt-1)`), giving a
+restarted runner a minute to come online. After `recoveryAttempts` failures it
+stops trying and raises one macOS notification and one POST to the Slack
+webhook per outage. The window's **Recovery log** lists attempts and outcomes
+since RunnerBar started.
+
+It never restarts a runner that is running a job, that you stopped yourself,
+that has `autoRecover: false`, or whose state is unknown because GitHub cannot
+be reached.
 
 ## Machine Health
 
-The dashboard's **Machine Health** card shows:
+**This Mac** in the window shows:
 
-- **Disk** free GB / total GB and a progress bar. Turns red when free % is
+- **Disk** free GB / total GB and a progress bar, with a warning when free % is
   below `diskWarnThresholdPercent`.
-- **Colima** running/stopped/not-installed, with Start/Stop buttons.
+- **Colima**, if installed, with a switch to start or stop it.
 - **Docker** running/stopped status.
-- **Clean Up...** opens a sheet that can run, in any combination: clean each
-  stopped instance's `_work/_temp`, `_work/_tool`, and `node_modules`;
+- **Free up space…** runs any combination of: clean each stopped instance's
+  `_work/_temp`, `_work/_tool`, and `node_modules`;
   `docker system prune -af --volumes`; `supabase stop`;
   `xcrun simctl delete unavailable`.
 
 ## AI providers
 
-Choose via **RunnerBar → Settings → AI Provider**. Supported providers:
+Choose one in **Settings**. Supported providers:
 
 - Codex: `codex exec`
 - Claude Code: `claude -p --max-turns 1`
@@ -325,7 +347,9 @@ scripts/run-ai-analysis.sh prompt.md analysis.md
 ```bash
 swift build          # debug build
 swift run RunnerBar  # run from the repo
+swift test           # unit tests
 scripts/build-app.sh # release .app bundle (unsigned)
+swift run RunnerBar --render-previews out  # draw every screen with sample data
 ```
 
 The codebase is a single SwiftPM executable target — no external
@@ -333,14 +357,18 @@ dependencies:
 
 | path | role |
 |------|------|
-| `Sources/RunnerBar/AppDelegate.swift` | menu bar UI, dashboard window, forms, timers |
+| `Sources/RunnerBar/AppModel.swift` | app state, refresh timer, and everything the user can do |
+| `Sources/RunnerBar/AppDelegate.swift`, `Dialog.swift` | menu bar icon, windows, alerts |
+| `Sources/RunnerBar/UI/` | SwiftUI screens, English/Korean text (`L10n.swift`), sample-data previews |
+| `Sources/RunnerBar/DashboardBuilder.swift`, `RunnerDraft.swift` | what the screens show; the add-runner form (no I/O) |
 | `Sources/RunnerBar/Monitor.swift` | `svc.sh`/`gh api`/`pmset` calls, registration & removal scripts, machine health |
-| `Sources/RunnerBar/GUIRunnerSupervisor.swift` | `gui` mode child-process lifecycle |
-| `Sources/RunnerBar/Watchdog.swift` | offline/hang detection, recovery, Slack + notification alerts |
-| `Sources/RunnerBar/DashboardCards.swift` | SwiftUI dashboard cards |
+| `Sources/RunnerBar/GUIRunnerSupervisor.swift` | `gui` mode start/stop |
+| `Sources/RunnerBar/RunnerFiles.swift` | what a runner folder and its processes say; finds unlisted runners |
+| `Sources/RunnerBar/Watchdog.swift` | recovery, Slack + notification alerts |
+| `Sources/RunnerBar/RecoveryTracker.swift`, `QueueHangs.swift` | when to restart or give up; which queued jobs are stuck (no I/O) |
+| `Sources/RunnerBar/ConfigStore.swift` | loads, watches, and saves the config file |
 | `Sources/RunnerBar/Config.swift`, `Models.swift` | config schema & domain models |
 | `Sources/RunnerBar/Shell.swift` | single subprocess runner (`Shell.run` / `Shell.runScript` / `Shell.quote`) |
-| `Sources/RunnerBar/Localization.swift` | English/Korean strings |
 | `runnerbar`, `scripts/` | headless registration & helper scripts |
 | `config/config.example.json` | starter config |
 
