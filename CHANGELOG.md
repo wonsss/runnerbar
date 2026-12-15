@@ -7,7 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Per-runner **Auto-recover** switch (`autoRecover`).
+- Runners set up in `~/actions-runners` but missing from the config are offered
+  for adding. Entries whose runner is no longer on this Mac or on GitHub say so.
+- The app honours `RUNNERBAR_CONFIG` and picks up config edits while running.
+- Unit tests, also run in CI.
+
+### Fixed
+
+- Current jobs and queue hangs never showed up, because the GitHub request was
+  sent as a POST.
+- The watchdog restarted healthy runners, and killed their jobs, when GitHub
+  could not be reached. It also revived runners the user had stopped and
+  repeated the same failure alert on every refresh.
+- Clean Up could delete files of a `gui` runner in the middle of a job.
+- A typo in the config file opened an empty config, and the next save erased
+  the runner list. In-app saves also overwrote edits made by scripts.
+- Stopping or restarting a `gui` runner left its listener running.
+- Scaling up a `gui` runner installed the new replicas as services.
+- RunnerBar froze when a command printed more than 64 KB.
+- CI looked for warnings in a cached build, so it never found any.
+- Recent events were empty for `gui` runners and showed UTC times.
+
 ### Changed
+
+- `gui` runners keep running when RunnerBar quits.
+- Stop, restart, and scale-down ask first when a job is running.
 
 - Prepared the repository for open-source release: neutralized personal
   paths and service-specific defaults, set bundle ID to

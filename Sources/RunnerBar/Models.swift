@@ -83,6 +83,7 @@ struct RunnerRunActivity: Sendable {
     var status: String
     var runnerName: String?
     var htmlURL: String
+    var startedAt: String?
 }
 
 struct RunnerLogEvent: Sendable {
@@ -99,10 +100,24 @@ enum ServiceState: String, Sendable {
     case error = "Error"
 }
 
+/// Whether the configured runner exists where the config says it does.
+enum RegistrationState: Sendable {
+    case registered
+    /// No registered runner in the folder: removed, or moved to another Mac.
+    case missingOnThisMac
+    /// The folder is set up, but GitHub no longer lists the runner.
+    case missingOnGitHub
+}
+
 struct RunnerSnapshot: Sendable {
     var parent: RunnerConfig
     var instance: RunnerInstance
     var serviceState: ServiceState
+    var registration: RegistrationState
+    /// False when GitHub could not be asked, so `githubStatus` says nothing.
+    var githubReachable: Bool
+    /// A job is running on this Mac right now, whatever GitHub says.
+    var runsJobLocally: Bool
     var githubStatus: String?
     var busy: Bool?
     var labels: [String]
@@ -115,7 +130,17 @@ struct RunnerSnapshot: Sendable {
     }
 
     var isBusy: Bool {
-        busy == true
+        busy == true || runsJobLocally
+    }
+
+    /// Restarting kills a running job, and a lost GitHub connection looks the same for a
+    /// perfectly healthy runner, so both count as unclear rather than down.
+    var condition: RunnerCondition {
+        if parent.isUserStopped || !parent.recoversAutomatically || registration != .registered { return .excluded }
+        if isOnline { return .healthy }
+        if isBusy { return .unclear }
+        if !githubReachable && serviceState == .started { return .unclear }
+        return .down
     }
 }
 

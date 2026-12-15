@@ -1,188 +1,115 @@
 import Foundation
 
-/// Supervises `gui`-mode runners by launching `./run.sh` as a **child process of RunnerBar**.
+/// Runs `gui`-mode runners by launching `./run.sh` from RunnerBar.
 ///
 /// Why: RunnerBar is a menu-bar app, so it runs in the logged-in **GUI (Aqua) session**.
-/// A child process it spawns inherits that session — which iOS Simulator / UI test jobs
-/// require. GitHub's `svc.sh` LaunchAgent instead runs in a background launchd session
-/// (no GUI), where Simulator apps mis-initialize (e.g. New Architecture TurboModules don't
+/// A process it spawns inherits that session — which iOS Simulator / UI test jobs
+/// require. GitHub's `svc.sh` LaunchAgent instead creates its own session without GUI
+/// access, where Simulator apps mis-initialize (e.g. New Architecture TurboModules don't
 /// register → "RNGoogleSignin could not be found"). See `RunnerMode`.
 ///
-/// Trade-off: a gui-mode runner is tied to RunnerBar's lifecycle — it stops when RunnerBar
-/// quits (handled in `applicationWillTerminate`).
+/// The runner outlives RunnerBar: `run.sh` gets its own process group, nothing is stopped
+/// on quit, and the next launch finds the running listener again by its path. Restarting or
+/// updating RunnerBar therefore never cuts off a job.
 final class GUIRunnerSupervisor: @unchecked Sendable {
-    private let lock = NSLock()
-    private var processes: [String: Process] = [:]   // instanceID -> running ./run.sh
-
     static let shared = GUIRunnerSupervisor()
 
-    // MARK: - Lifecycle
+    /// Serialises start/stop so a double click cannot launch a runner twice.
+    private let lock = NSLock()
+
+    /// How long a listener gets to cancel its job and say goodbye to GitHub.
+    private let stopTimeout: TimeInterval = 30
 
     func start(_ instance: RunnerInstance) -> ShellResult {
         lock.lock()
-        if let p = processes[instance.instanceID], p.isRunning {
-            lock.unlock()
-            return ShellResult(status: 0, output: "Already running in GUI session (pid \(p.processIdentifier)).")
-        }
-        lock.unlock()
+        defer { lock.unlock() }
+        return launch(instance)
+    }
 
-        // An orphan from a previous RunnerBar (reparented) may still be running. Don't double-spawn.
-        if externalPID(for: instance) != nil {
-            return ShellResult(status: 0, output: "Already running (external process for this runner path).")
-        }
+    func stop(_ instance: RunnerInstance) -> ShellResult {
+        lock.lock()
+        defer { lock.unlock() }
+        return shutDown(instance)
+    }
 
-        let runScript = (instance.runnerPath as NSString).appendingPathComponent("run.sh")
+    func restart(_ instance: RunnerInstance) -> ShellResult {
+        lock.lock()
+        defer { lock.unlock() }
+        let stopped = shutDown(instance)
+        guard stopped.status == 0 else { return stopped }
+        return launch(instance)
+    }
+
+    func state(_ instance: RunnerInstance) -> ServiceState {
+        RunnerFiles.isAlive(at: instance.runnerPath) ? .started : .stopped
+    }
+
+    static func logPath(for runnerPath: String) -> String {
+        runnerPath + "/_diag/runnerbar-gui.log"
+    }
+
+    // MARK: - Helpers
+
+    private func launch(_ instance: RunnerInstance) -> ShellResult {
+        if RunnerFiles.isAlive(at: instance.runnerPath) {
+            return ShellResult(status: 0, output: "Already running.")
+        }
+        let runScript = instance.runnerPath + "/run.sh"
         guard FileManager.default.isExecutableFile(atPath: runScript) else {
             return ShellResult(status: 127, output: "run.sh not found or not executable at \(runScript)")
         }
-
-        let logHandle = makeLogHandle(for: instance)
+        guard RunnerFiles.isConfigured(at: instance.runnerPath) else {
+            return ShellResult(status: 126, output: "No runner is registered in \(instance.runnerPath).")
+        }
 
         let process = Process()
         process.executableURL = URL(fileURLWithPath: runScript)
         process.currentDirectoryURL = URL(fileURLWithPath: instance.runnerPath)
-        process.environment = childEnvironment()
-        process.standardInput = FileHandle.nullDevice         // never prompt for input
-        if let logHandle {
-            process.standardOutput = logHandle
-            process.standardError = logHandle
+        var environment = Shell.childEnvironment()
+        // The runner's actions/checkout configures git auth via a token header; make sure
+        // git never falls back to an interactive credential prompt (which would fail headless).
+        environment["GIT_TERMINAL_PROMPT"] = "0"
+        process.environment = environment
+        process.standardInput = FileHandle.nullDevice
+        if let log = openLog(for: instance) {
+            process.standardOutput = log
+            process.standardError = log
         }
-        process.terminationHandler = { [weak self] proc in
-            guard let self else { return }
-            self.lock.lock()
-            if self.processes[instance.instanceID] === proc {
-                self.processes.removeValue(forKey: instance.instanceID)
-            }
-            self.lock.unlock()
-        }
-
         do {
             try process.run()
         } catch {
             return ShellResult(status: 127, output: "Failed to launch run.sh: \(error.localizedDescription)")
         }
-
-        lock.lock()
-        processes[instance.instanceID] = process
-        lock.unlock()
-        writePIDFile(pid: process.processIdentifier, for: instance)
-
-        return ShellResult(status: 0, output: "Started in GUI session (pid \(process.processIdentifier)).")
+        return ShellResult(status: 0, output: "Started (pid \(process.processIdentifier)).")
     }
 
-    func stop(_ instance: RunnerInstance) -> ShellResult {
-        lock.lock()
-        let tracked = processes.removeValue(forKey: instance.instanceID)
-        lock.unlock()
-
-        if let p = tracked, p.isRunning {
-            // SIGINT → GitHub runner finishes the current job, then exits gracefully.
-            p.interrupt()
-            if !waitForExit(p, timeout: 25) {
-                p.terminate()
-                _ = waitForExit(p, timeout: 5)
+    /// Signals the listener itself. `run.sh` does not pass SIGINT on, so signalling only the
+    /// script would leave the listener running. Once the listener exits, the scripts follow.
+    private func shutDown(_ instance: RunnerInstance) -> ShellResult {
+        let path = instance.runnerPath
+        guard RunnerFiles.isAlive(at: path) else { return ShellResult(status: 0, output: "Not running.") }
+        for signal in [SIGINT, SIGTERM, SIGKILL] {
+            if let pid = RunnerFiles.listenerPID(at: path) { kill(pid, signal) }
+            let deadline = Date().addingTimeInterval(signal == SIGINT ? stopTimeout : 8)
+            while Date() < deadline {
+                if !RunnerFiles.isAlive(at: path) { return ShellResult(status: 0, output: "Stopped.") }
+                Thread.sleep(forTimeInterval: 0.3)
             }
-            removePIDFile(for: instance)
-            return ShellResult(status: 0, output: "Stopped GUI-session runner (pid \(p.processIdentifier)).")
         }
+        return ShellResult(status: 1, output: "The runner at \(path) did not stop.")
+    }
 
-        // Fall back to an orphaned external process for this runner path.
-        if let pid = externalPID(for: instance) {
-            _ = Shell.run(["kill", "-INT", String(pid)])
-            removePIDFile(for: instance)
-            return ShellResult(status: 0, output: "Sent SIGINT to external runner process (pid \(pid)).")
+    private func openLog(for instance: RunnerInstance) -> FileHandle? {
+        let path = Self.logPath(for: instance.runnerPath)
+        let files = FileManager.default
+        try? files.createDirectory(atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+        // Keep history across restarts; start over once it gets large.
+        let size = (try? files.attributesOfItem(atPath: path))?[.size] as? Int ?? 0
+        if !files.fileExists(atPath: path) || size > 5_000_000 {
+            files.createFile(atPath: path, contents: nil)
         }
-
-        removePIDFile(for: instance)
-        return ShellResult(status: 0, output: "Not running.")
-    }
-
-    func restart(_ instance: RunnerInstance) -> ShellResult {
-        _ = stop(instance)
-        return start(instance)
-    }
-
-    func isRunning(_ instance: RunnerInstance) -> Bool {
-        lock.lock()
-        let tracked = processes[instance.instanceID]?.isRunning ?? false
-        lock.unlock()
-        if tracked { return true }
-        return externalPID(for: instance) != nil
-    }
-
-    func state(_ instance: RunnerInstance) -> ServiceState {
-        isRunning(instance) ? .started : .stopped
-    }
-
-    /// Stop every tracked gui runner — call from `applicationWillTerminate`.
-    func stopAllTracked() {
-        lock.lock()
-        let running = processes.values.filter { $0.isRunning }
-        processes.removeAll()
-        lock.unlock()
-        for p in running { p.interrupt() }
-        for p in running { _ = waitForExit(p, timeout: 8) }
-        for p in running where p.isRunning { p.terminate() }
-    }
-
-    // MARK: - Helpers
-
-    /// PID of a Runner.Listener whose executable lives under this runner's path
-    /// (handles orphans reparented after a RunnerBar restart). Returns nil if none.
-    private func externalPID(for instance: RunnerInstance) -> Int32? {
-        let needle = (instance.runnerPath as NSString).appendingPathComponent("bin/Runner.Listener")
-        let result = Shell.run(["pgrep", "-f", needle])
-        guard result.status == 0 else { return nil }
-        let pid = result.output
-            .split(whereSeparator: { $0 == "\n" || $0 == " " })
-            .compactMap { Int32($0) }
-            .first
-        return pid
-    }
-
-    private func childEnvironment() -> [String: String] {
-        var env = ProcessInfo.processInfo.environment
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let fallbackPath = [
-            "\(home)/.local/bin", "/opt/homebrew/bin", "/usr/local/bin",
-            "/usr/bin", "/bin", "/usr/sbin", "/sbin"
-        ].joined(separator: ":")
-        env["PATH"] = [env["PATH"], fallbackPath].compactMap(\.self).joined(separator: ":")
-        env["HOME"] = home
-        // The runner's actions/checkout configures git auth via a token header; make sure
-        // git never falls back to an interactive credential prompt (which would fail headless).
-        env["GIT_TERMINAL_PROMPT"] = "0"
-        return env
-    }
-
-    private func diagDirectory(for instance: RunnerInstance) -> String {
-        let dir = (instance.runnerPath as NSString).appendingPathComponent("_diag")
-        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
-        return dir
-    }
-
-    private func makeLogHandle(for instance: RunnerInstance) -> FileHandle? {
-        let path = (diagDirectory(for: instance) as NSString).appendingPathComponent("runnerbar-gui.log")
-        let fm = FileManager.default
-        fm.createFile(atPath: path, contents: nil)   // truncate: fresh log each start
-        return FileHandle(forWritingAtPath: path)
-    }
-
-    private func writePIDFile(pid: Int32, for instance: RunnerInstance) {
-        let path = (diagDirectory(for: instance) as NSString).appendingPathComponent("runnerbar.pid")
-        try? "\(pid)\n".write(toFile: path, atomically: true, encoding: .utf8)
-    }
-
-    private func removePIDFile(for instance: RunnerInstance) {
-        let path = (diagDirectory(for: instance) as NSString).appendingPathComponent("runnerbar.pid")
-        try? FileManager.default.removeItem(atPath: path)
-    }
-
-    private func waitForExit(_ process: Process, timeout: TimeInterval) -> Bool {
-        let deadline = Date().addingTimeInterval(timeout)
-        while process.isRunning && Date() < deadline {
-            Thread.sleep(forTimeInterval: 0.2)
-        }
-        return !process.isRunning
+        // O_APPEND: the previous listener may still be writing its last lines.
+        let descriptor = open(path, O_WRONLY | O_APPEND | O_CLOEXEC)
+        return descriptor < 0 ? nil : FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
     }
 }

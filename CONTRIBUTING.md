@@ -29,9 +29,12 @@ swift run RunnerBar  # run the menu bar app from the repo
 scripts/build-app.sh # release .app bundle at .build/RunnerBar.app
 ```
 
-Tests: the package currently has no test target. If you add non-trivial pure
-logic (parsing, validation, config handling), adding a `Tests/` target is a
-welcome contribution.
+Tests live in `Tests/RunnerBarTests` and run with `swift test`. Add one for
+non-trivial logic (parsing, recovery decisions, config handling). Tests must not
+touch real runners or `~/.runnerbar`: use a temporary folder.
+
+To try the app without touching your own setup, point it at another config:
+`RUNNERBAR_CONFIG=/path/to/test.json swift run RunnerBar`.
 
 ## Code conventions
 

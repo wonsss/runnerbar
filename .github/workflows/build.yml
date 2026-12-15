@@ -12,11 +12,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Build
-        run: swift build -c release
+        run: |
+          set -o pipefail
+          swift build -c release 2>&1 | tee build.log
       - name: Check for warnings
         run: |
-          output=$(swift build -c release 2>&1)
-          if echo "$output" | grep -qi "warning:"; then
-            echo "$output"
+          # A second build would be cached and print nothing, so read the first one.
+          if grep -i "warning:" build.log; then
             exit 1
           fi
+      - name: Test
+        run: swift test

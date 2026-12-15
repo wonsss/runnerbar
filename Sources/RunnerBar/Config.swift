@@ -45,6 +45,17 @@ struct RunnerBarConfig: Codable, Sendable {
         self.diskWarnThresholdPercent = diskWarnThresholdPercent
     }
 
+    static let initial = RunnerBarConfig(
+        language: AppLanguage.english.rawValue,
+        defaultAIProvider: AIProvider.codex.rawValue,
+        aiProviderFallbackOrder: AIProvider.allCases.map(\.rawValue),
+        refreshIntervalSeconds: 20,
+        runners: [],
+        slackWebhookURL: nil,
+        watchdog: WatchdogConfig.defaults,
+        diskWarnThresholdPercent: 15
+    )
+
     var appLanguage: AppLanguage {
         AppLanguage(rawValue: language ?? "") ?? .english
     }
@@ -115,9 +126,9 @@ enum AIProvider: String, CaseIterable, Sendable {
 ///   background launchd session (no GUI/Aqua session) — iOS Simulator / UI test jobs
 ///   fail there (e.g. New Architecture TurboModule registration breaks → app crashes
 ///   with "RNGoogleSignin could not be found").
-/// - `gui`: RunnerBar launches `./run.sh` as its own child process, so the runner
-///   inherits RunnerBar's GUI (Aqua) session — required for Simulator/UI tests.
-///   Trade-off: the runner is tied to RunnerBar's lifecycle (stops when RunnerBar quits).
+/// - `gui`: RunnerBar launches `./run.sh` itself, so the runner inherits RunnerBar's GUI
+///   (Aqua) session — required for Simulator/UI tests. It keeps running when RunnerBar
+///   quits, but starts after a reboot only once RunnerBar does.
 enum RunnerMode: String, Codable, Sendable {
     case service
     case gui
@@ -134,6 +145,13 @@ struct RunnerConfig: Codable, Identifiable, Sendable {
     var replicas: Int?
     /// "service" (default) or "gui". See `RunnerMode`.
     var mode: String?
+    /// Restart this runner when it drops. Default true.
+    var autoRecover: Bool?
+    /// The user stopped it in RunnerBar, so it stays stopped until they start it.
+    var userStopped: Bool?
+
+    var recoversAutomatically: Bool { autoRecover ?? true }
+    var isUserStopped: Bool { userStopped ?? false }
 
     var instanceCount: Int { max(1, replicas ?? 1) }
 

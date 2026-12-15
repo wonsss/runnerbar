@@ -16,7 +16,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         return w
     }()
-    private var config: RunnerBarConfig!
+    private let store = ConfigStore()
+    private var config: RunnerBarConfig { store.current }
+    private var found: [RunnerConfig] = []
+    private var reportedConfigError: String?
     private var snapshots: [RunnerSnapshot] = []
     private var power = PowerSnapshot(acSleep: nil, acDisplaySleep: nil, acDiskSleep: nil, acWakeOnNetwork: nil)
     private var health = MachineHealth(diskFreePercent: nil, diskFreeGB: nil, diskTotalGB: nil, colimaRunning: nil, colimaInstalled: false, dockerRunning: nil, error: nil)
@@ -27,36 +30,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
-        config = monitor.loadConfig()
         watchdog.requestNotificationPermission()
         configureStatusItem()
         refresh()
-        timer = Timer.scheduledTimer(withTimeInterval: max(config.refreshIntervalSeconds, 5), repeats: true) { [weak self] _ in
+        scheduleRefresh()
+        startGUIRunnersIfNeeded()
+    }
+
+    private func scheduleRefresh() {
+        let interval = max(config.refreshIntervalSeconds, 5)
+        guard timer?.timeInterval != interval else { return }
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.refresh()
             }
         }
-        startGUIRunnersIfNeeded()
     }
 
-    /// `gui`-mode runners must be children of RunnerBar (this GUI/Aqua session) to run
-    /// Simulator/UI jobs. Bring them up on launch; `applicationWillTerminate` stops them.
+    /// Nothing starts `gui`-mode runners at login but RunnerBar. Already running ones
+    /// (they outlive the app) are left as they are.
     private func startGUIRunnersIfNeeded() {
-        let guiRunners = config.runners.filter { $0.effectiveMode == .gui }
+        let guiRunners = config.runners.filter { $0.effectiveMode == .gui && !$0.isUserStopped }
         guard !guiRunners.isEmpty else { return }
         let monitor = self.monitor
         DispatchQueue.global(qos: .utility).async {
             for runner in guiRunners {
-                for instance in runner.instances() {
+                for instance in runner.instances() where RunnerFiles.isConfigured(at: instance.runnerPath) {
                     _ = monitor.startInstance(instance)
                 }
             }
         }
     }
 
-    func applicationWillTerminate(_ notification: Notification) {
-        // gui-mode runners are our children — stop them cleanly so jobs aren't left orphaned.
-        monitor.guiSupervisor.stopAllTracked()
+    /// Picks up edits made by scripts or by hand while the app is running.
+    private func pickUpConfigChanges() {
+        let known = Set(config.runners.map(\.id))
+        if store.reloadIfChanged() {
+            scheduleRefresh()
+            if config.runners.contains(where: { !known.contains($0.id) && $0.effectiveMode == .gui }) {
+                startGUIRunnersIfNeeded()
+            }
+        }
+        if store.loadError != reportedConfigError {
+            reportedConfigError = store.loadError
+            updateTitleForCurrentState()
+        }
     }
 
     private func configureStatusItem() {
@@ -71,21 +90,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem.button?.performClick(nil)
     }
 
-    private func refresh() {
-        guard !isRefreshing else { return }
+    private var refreshAgain = false
+
+    /// `force` also re-reads quiet repositories from GitHub instead of reusing the last answer.
+    private func refresh(force: Bool = false) {
+        guard !isRefreshing else {
+            // Something changed meanwhile; the running refresh may have missed it.
+            if force { refreshAgain = true }
+            return
+        }
         isRefreshing = true
+        pickUpConfigChanges()
         let monitor = monitor
-        let currentConfig = config!
+        let currentConfig = config
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let report = monitor.collect(config: currentConfig)
+            let report = monitor.collect(config: currentConfig, force: force)
             Task { @MainActor in
                 guard let self else { return }
                 self.snapshots = report.snapshots
                 self.power = report.power
                 self.health = report.health
                 self.hangs = report.hangs
+                self.found = report.found
                 self.isRefreshing = false
-                self.watchdog.evaluate(report: report, config: currentConfig)
+                if self.refreshAgain {
+                    // This report may predate what the user just did, so don't act on it.
+                    self.refreshAgain = false
+                    self.refresh(force: true)
+                } else {
+                    self.watchdog.evaluate(report: report, config: self.config)
+                }
                 self.updateTitleForCurrentState()
                 self.rebuildMenu()
                 self.rebuildDashboardIfVisible()
@@ -93,8 +127,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// Runners that live on this Mac; leftovers of moved ones don't count.
+    private var present: [RunnerSnapshot] {
+        snapshots.filter { $0.registration != .missingOnThisMac }
+    }
+
     private func updateTitleForCurrentState() {
-        if watchdog.hasActiveAlert {
+        if store.loadError != nil || snapshots.contains(where: { watchdog.hasGivenUp($0.instance) }) {
             updateTitle(color: .systemRed, text: "!")
         } else if snapshots.contains(where: { $0.error != nil || $0.serviceState == .error }) {
             updateTitle(color: .systemRed, text: "RB")
@@ -104,7 +143,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             updateTitle(color: .systemBlue, text: "RB")
         } else if snapshots.contains(where: { $0.serviceState == .started && $0.githubStatus != "online" }) {
             updateTitle(color: .systemYellow, text: "RB")
-        } else if snapshots.allSatisfy(\.isOnline) && !snapshots.isEmpty {
+        } else if !present.isEmpty && present.allSatisfy(\.isOnline) {
             updateTitle(color: .systemGreen, text: "RB")
         } else {
             updateTitle(color: .systemGray, text: "RB")
@@ -122,6 +161,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func rebuildMenu() {
         let menu = NSMenu()
         menu.addItem(NSMenuItem(title: "RunnerBar  \(overallSummary())", action: nil, keyEquivalent: ""))
+        if store.loadError != nil {
+            menu.addItem(actionItem(t("configUnreadable"), selector: #selector(openConfig)))
+        }
         menu.addItem(.separator())
         menu.addItem(actionItem(t("openDashboard"), selector: #selector(openDashboard)))
         menu.addItem(actionItem(t("refreshNow"), selector: #selector(refreshAction)))
@@ -129,6 +171,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         for snapshot in snapshots {
             addRunner(snapshot, to: menu)
+        }
+        for runner in found {
+            menu.addItem(actionItem(String(format: t("addFound"), runner.displayName), selector: #selector(addFoundRunner(_:)), representedObject: runner.runnerPath))
         }
 
         menu.addItem(.separator())
@@ -201,6 +246,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         submenu.addItem(.separator())
+        let autoRecover = actionItem(t("autoRecover"), selector: #selector(toggleAutoRecover(_:)), representedObject: snapshot.parent.id)
+        autoRecover.state = snapshot.parent.recoversAutomatically ? .on : .off
+        submenu.addItem(autoRecover)
         submenu.addItem(actionItem("Start", selector: #selector(startRunner(_:)), representedObject: snapshot.parent.id))
         submenu.addItem(actionItem("Stop", selector: #selector(stopRunner(_:)), representedObject: snapshot.parent.id))
         submenu.addItem(actionItem("Restart", selector: #selector(restartRunner(_:)), representedObject: snapshot.parent.id))
@@ -234,6 +282,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func compactSummary(_ snapshot: RunnerSnapshot) -> String {
+        switch snapshot.registration {
+        case .missingOnThisMac: return t("notOnThisMac")
+        case .missingOnGitHub: return t("notOnGitHub")
+        case .registered: break
+        }
         if snapshot.error != nil || snapshot.serviceState == .error {
             return "Error"
         }
@@ -250,6 +303,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func overallSummary() -> String {
+        let snapshots = present
         guard !snapshots.isEmpty else { return "No runners" }
         let online = snapshots.filter(\.isOnline).count
         let busy = snapshots.filter(\.isBusy).count
@@ -280,7 +334,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func refreshAction() {
-        refresh()
+        refresh(force: true)
     }
 
     private var dashboardScrollView: NSScrollView?
@@ -311,42 +365,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func reloadConfig() {
-        config = monitor.loadConfig()
-        refresh()
+        refresh(force: true)
+        if let error = store.loadError {
+            showError(t("configUnreadable"), detail: ConfigError.unreadable(path: store.url.path, reason: error).localizedDescription)
+        }
     }
 
     @objc private func setEnglish() {
-        config.language = AppLanguage.english.rawValue
-        saveCurrentConfig()
+        updateConfig { $0.language = AppLanguage.english.rawValue }
     }
 
     @objc private func setKorean() {
-        config.language = AppLanguage.korean.rawValue
-        saveCurrentConfig()
+        updateConfig { $0.language = AppLanguage.korean.rawValue }
     }
 
     @objc private func setAIProvider(_ sender: NSMenuItem) {
         guard let rawValue = sender.representedObject as? String,
               let provider = AIProvider(rawValue: rawValue)
         else { return }
-        config.defaultAIProvider = provider.rawValue
-        let currentFallbacks = config.effectiveAIFallbackOrder
-        config.aiProviderFallbackOrder = ([provider] + currentFallbacks.filter { $0 != provider }).map(\.rawValue)
-        saveCurrentConfig()
+        updateConfig { config in
+            config.defaultAIProvider = provider.rawValue
+            let currentFallbacks = config.effectiveAIFallbackOrder
+            config.aiProviderFallbackOrder = ([provider] + currentFallbacks.filter { $0 != provider }).map(\.rawValue)
+        }
     }
 
     @objc private func toggleAIFallbackOrder() {
-        let current = config.effectiveAIFallbackOrder
-        let next: [AIProvider]
-        if current.first == .codex {
-            next = [.claude, .codex]
-            config.defaultAIProvider = AIProvider.claude.rawValue
-        } else {
-            next = [.codex, .claude]
-            config.defaultAIProvider = AIProvider.codex.rawValue
+        let next: [AIProvider] = config.effectiveAIFallbackOrder.first == .codex ? [.claude, .codex] : [.codex, .claude]
+        updateConfig {
+            $0.defaultAIProvider = next[0].rawValue
+            $0.aiProviderFallbackOrder = next.map(\.rawValue)
         }
-        config.aiProviderFallbackOrder = next.map(\.rawValue)
-        saveCurrentConfig()
     }
 
     @objc private func runAIHealthCheck() {
@@ -466,8 +515,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
 
         guard validate(runner) else { return }
-        config.runners.append(runner)
-        saveCurrentConfig()
+        updateConfig { $0.runners.append(runner) }
     }
 
     @objc private func configSettings() {
@@ -499,24 +547,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
-        config.refreshIntervalSeconds = interval
         let slackVal = slackField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        config.slackWebhookURL = slackVal.isEmpty ? nil : slackVal
-        if let diskInt = Int(diskField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)),
-           diskInt > 0 && diskInt < 100 {
-            config.diskWarnThresholdPercent = diskInt
-        }
-        var wd = config.effectiveWatchdog
-        wd.enabled = watchdogCheckbox.state == .on
-        config.watchdog = wd
-
-        timer?.invalidate()
-        timer = Timer.scheduledTimer(withTimeInterval: max(config.refreshIntervalSeconds, 5), repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                self?.refresh()
+        let diskInt = Int(diskField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines))
+        let watchdogOn = watchdogCheckbox.state == .on
+        updateConfig { config in
+            config.refreshIntervalSeconds = interval
+            config.slackWebhookURL = slackVal.isEmpty ? nil : slackVal
+            if let diskInt, diskInt > 0 && diskInt < 100 {
+                config.diskWarnThresholdPercent = diskInt
             }
+            var wd = config.effectiveWatchdog
+            wd.enabled = watchdogOn
+            config.watchdog = wd
         }
-        saveCurrentConfig()
+        scheduleRefresh()
     }
 
     @objc private func registerRepositoryRunner() {
@@ -569,8 +613,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             Task { @MainActor in
                 guard let self else { return }
                 if result.status == 0 {
-                    self.config.runners.append(runner)
-                    self.saveCurrentConfig()
+                    self.updateConfig { $0.runners.append(runner) }
                     self.showInfo("Runner registered", detail: "\(runner.displayName) is registered and started.")
                 } else {
                     self.updateTitleForCurrentState()
@@ -589,58 +632,102 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         alert.addButton(withTitle: "Cancel")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
 
-        config.runners.removeAll { $0.id == runner.id }
-        saveCurrentConfig()
+        watchdog.reset(runner.instances())
+        updateConfig { $0.runners.removeAll { $0.id == runner.id } }
     }
 
     @objc private func startAllRunners() {
-        runBulkControl(action: monitor.start)
+        control(config.runners, .start)
     }
 
     @objc private func stopAllRunners() {
-        runBulkControl(action: monitor.stop)
+        control(config.runners, .stop)
     }
 
     @objc private func restartAllRunners() {
-        runBulkControl(action: monitor.restart)
+        control(config.runners, .restart)
     }
 
     @objc private func startRunner(_ sender: NSMenuItem) {
-        runControl(sender, action: monitor.start)
+        control(runner(for: sender).map { [$0] } ?? [], .start)
     }
 
     @objc private func stopRunner(_ sender: NSMenuItem) {
-        runControl(sender, action: monitor.stop)
+        control(runner(for: sender).map { [$0] } ?? [], .stop)
     }
 
     @objc private func restartRunner(_ sender: NSMenuItem) {
-        runControl(sender, action: monitor.restart)
+        control(runner(for: sender).map { [$0] } ?? [], .restart)
     }
 
-    private func runControl(_ sender: NSMenuItem, action: @escaping @Sendable (RunnerConfig) -> ShellResult) {
+    private enum ControlAction: Sendable { case start, stop, restart }
+
+    private func control(_ runners: [RunnerConfig], _ action: ControlAction) {
+        // Leftover entries of moved runners have nothing to control.
+        let runners = runners.filter { runner in
+            runner.instances().contains { RunnerFiles.isConfigured(at: $0.runnerPath) }
+        }
+        guard !runners.isEmpty else { return }
+        let ids = Set(runners.map(\.id))
+        if action != .start {
+            let busy = snapshots.filter { ids.contains($0.parent.id) && $0.isBusy }
+            guard busy.isEmpty || confirmInterrupting(busy) else { return }
+        }
+
+        // Remember the intent first, so the watchdog does not bring back a stopped runner.
+        watchdog.reset(runners.flatMap { $0.instances() })
+        updateConfig { config in
+            for index in config.runners.indices where ids.contains(config.runners[index].id) {
+                config.runners[index].userStopped = action == .stop ? true : nil
+            }
+        }
+
+        let monitor = monitor
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let failures = runners.compactMap { runner -> String? in
+                let result = switch action {
+                case .start: monitor.start(runner)
+                case .stop: monitor.stop(runner)
+                case .restart: monitor.restart(runner)
+                }
+                return result.status == 0 ? nil : "\(runner.displayName)\n\(result.output)"
+            }
+            Task { @MainActor in
+                guard let self else { return }
+                self.refresh(force: true)
+                if !failures.isEmpty {
+                    self.showError(self.t("controlFailed"), detail: failures.joined(separator: "\n\n"))
+                }
+            }
+        }
+    }
+
+    private func confirmInterrupting(_ busy: [RunnerSnapshot]) -> Bool {
+        let alert = NSAlert()
+        alert.messageText = t("interruptTitle")
+        alert.informativeText = t("interruptDetail") + "\n\n" + busy.map { snapshot in
+            "\(snapshot.instance.runnerName)" + (snapshot.currentRuns.first.map { ": \($0.jobName)" } ?? "")
+        }.joined(separator: "\n")
+        alert.addButton(withTitle: t("interruptConfirm"))
+        alert.addButton(withTitle: t("cancel"))
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+
+    @objc private func toggleAutoRecover(_ sender: NSMenuItem) {
         guard let runner = runner(for: sender) else { return }
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            _ = action(runner)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-                Task { @MainActor in
-                    self?.refresh()
-                }
-            }
+        updateConfig { config in
+            guard let index = config.runners.firstIndex(where: { $0.id == runner.id }) else { return }
+            config.runners[index].autoRecover = runner.recoversAutomatically ? false : nil
         }
     }
 
-    private func runBulkControl(action: @escaping @Sendable (RunnerConfig) -> ShellResult) {
-        let runners = config.runners
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            for runner in runners {
-                _ = action(runner)
-            }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-                Task { @MainActor in
-                    self?.refresh()
-                }
-            }
-        }
+    @objc private func addFoundRunner(_ sender: NSMenuItem) {
+        guard let path = sender.representedObject as? String,
+              var runner = found.first(where: { $0.runnerPath == path })
+        else { return }
+        runner.id = uniqueRunnerID(runner.id)
+        let added = runner
+        updateConfig { $0.runners.append(added) }
     }
 
     private func rebuildDashboardIfVisible() {
@@ -947,9 +1034,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func compactTime(_ timestamp: String) -> String {
+        // Runner logs use "2026-10-12 08:45:26Z"
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime]
-        guard let date = formatter.date(from: timestamp) else {
+        guard let date = formatter.date(from: timestamp.replacingOccurrences(of: " ", with: "T")) else {
             return timestamp
                 .replacingOccurrences(of: #"^\d{4}-"#, with: "", options: .regularExpression)
                 .replacingOccurrences(of: "T", with: " ")
@@ -1054,10 +1142,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func saveCurrentConfig() {
+    private func updateConfig(_ change: (inout RunnerBarConfig) -> Void) {
         do {
-            try monitor.saveConfig(config)
-            refresh()
+            try store.update(change)
+            refresh(force: true)
         } catch {
             showError("Could not save config", detail: error.localizedDescription)
         }
@@ -1297,7 +1385,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func openConfig() {
-        NSWorkspace.shared.open(URL(fileURLWithPath: monitor.configPath()))
+        NSWorkspace.shared.open(store.url)
     }
 
     @objc private func copyPowerFixCommand() {
@@ -1387,36 +1475,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func scale(parent: RunnerConfig, target: Int) {
         let current = parent.instanceCount
         if target == current { return }
-        guard let idx = config.runners.firstIndex(where: { $0.id == parent.id }) else { return }
-
         if target > current {
             updateTitle(color: .systemYellow, text: "SCL")
-            let newInstances = (current + 1...target).map { index in
-                RunnerInstance(
-                    parentID: parent.id,
-                    index: index,
-                    displayName: "\(parent.displayName) #\(index)",
-                    owner: parent.owner,
-                    repo: parent.repo,
-                    runnerName: RunnerConfig.derivedRunnerName(base: parent.runnerName, index: index),
-                    runnerPath: RunnerConfig.derivedRunnerPath(base: parent.runnerPath, index: index),
-                    labels: parent.labels
-                )
-            }
+            var scaled = parent
+            scaled.replicas = target
+            let newInstances = Array(scaled.instances().dropFirst(current))
             let monitor = monitor
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 var failures: [String] = []
+                var reached = current
                 for instance in newInstances {
                     let r = monitor.registerInstance(instance)
                     if r.status != 0 {
-                        failures.append("instance #\(instance.index): \(r.output.prefix(120))")
+                        failures.append("instance #\(instance.index): \(r.output.suffix(300))")
+                        break
                     }
+                    reached = instance.index
                 }
+                let count = reached
                 Task { @MainActor in
                     guard let self else { return }
+                    // Keep the ones that did register, or they would run unmanaged.
+                    self.setReplicas(count, of: parent.id)
                     if failures.isEmpty {
-                        self.config.runners[idx].replicas = target
-                        self.saveCurrentConfig()
                         self.showInfo("Scaled up", detail: "\(parent.displayName) now has \(target) instances.")
                     } else {
                         self.updateTitleForCurrentState()
@@ -1425,31 +1506,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         } else {
-            let toRemove = (target + 1...current).map { index in
-                RunnerInstance(
-                    parentID: parent.id,
-                    index: index,
-                    displayName: "\(parent.displayName) #\(index)",
-                    owner: parent.owner,
-                    repo: parent.repo,
-                    runnerName: RunnerConfig.derivedRunnerName(base: parent.runnerName, index: index),
-                    runnerPath: RunnerConfig.derivedRunnerPath(base: parent.runnerPath, index: index),
-                    labels: parent.labels
-                )
-            }
+            let toRemove = Array(parent.instances().dropFirst(target))
+            let removedIDs = Set(toRemove.map(\.instanceID))
+            let busy = snapshots.filter { removedIDs.contains($0.instance.instanceID) && $0.isBusy }
+            guard busy.isEmpty || confirmInterrupting(busy) else { return }
+            watchdog.reset(toRemove)
             let monitor = monitor
             updateTitle(color: .systemYellow, text: "SCL")
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                for instance in toRemove {
-                    _ = monitor.removeInstance(instance)
+                // Last one first, so a failure leaves no gap in the numbering.
+                var count = current
+                var failure: String?
+                for instance in toRemove.reversed() {
+                    let r = monitor.removeInstance(instance)
+                    if r.status != 0 {
+                        failure = "\(instance.runnerName): \(r.output.suffix(300))"
+                        break
+                    }
+                    count = instance.index - 1
                 }
+                let reached = count
+                let message = failure
                 Task { @MainActor in
                     guard let self else { return }
-                    self.config.runners[idx].replicas = target
-                    self.saveCurrentConfig()
-                    self.showInfo("Scaled down", detail: "\(parent.displayName) now has \(target) instances.")
+                    self.setReplicas(reached, of: parent.id)
+                    if let message {
+                        self.showError("Scale down failed", detail: message)
+                    } else {
+                        self.showInfo("Scaled down", detail: "\(parent.displayName) now has \(reached) instances.")
+                    }
                 }
             }
+        }
+    }
+
+    private func setReplicas(_ count: Int, of id: String) {
+        updateConfig { config in
+            guard let index = config.runners.firstIndex(where: { $0.id == id }) else { return }
+            config.runners[index].replicas = count
         }
     }
 
@@ -1509,14 +1603,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let runSim = cleanSim.state == .on
 
         let monitor = monitor
-        let currentConfig = config!
+        let currentConfig = config
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             var lines: [String] = []
             if runWork {
                 for parent in currentConfig.runners {
                     for instance in parent.instances() {
-                        let svc = Shell.run(["./svc.sh", "status"], cwd: instance.runnerPath)
-                        if svc.output.contains("Started:") {
+                        if monitor.isRunning(instance) {
                             lines.append("Skipped \(instance.runnerName): runner is started — stop it first.")
                             continue
                         }

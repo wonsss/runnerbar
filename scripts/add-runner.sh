@@ -56,7 +56,7 @@ REPO_NAME="${REPO##*/}"
 
 prompt LABELS "Runner labels (comma-separated)" "${LABELS:-${REPO_NAME}-runner}"
 prompt REPLICAS "Parallel replicas" "${REPLICAS:-3}"
-prompt MODE "Mode (service=launchd background / gui=RunnerBar child, for Simulator jobs)" "${MODE:-service}"
+prompt MODE "Mode (service=launchd background / gui=started by RunnerBar, for Simulator jobs)" "${MODE:-service}"
 prompt DIR "Runner base directory" "${DIR:-$HOME/actions-runners/$REPO_NAME}"
 
 cat >&2 <<EOF
