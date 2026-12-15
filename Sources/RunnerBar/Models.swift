@@ -1,4 +1,3 @@
-import AppKit
 import Foundation
 
 struct GitHubRunnersResponse: Decodable, Sendable {
@@ -159,21 +158,21 @@ struct MachineHealth: Sendable {
     }
 }
 
-enum WatchdogAlertKind: String, Sendable {
-    case offline
-    case hang
-    case recoveryStarted
-    case recoverySucceeded
-    case recoveryFailed
-}
+/// Something the watchdog saw or did, newest first in its log.
+struct WatchdogEvent: Sendable, Identifiable {
+    enum Kind: Sendable, Equatable {
+        case wentOffline
+        case restarting(attempt: Int, max: Int)
+        case restartFailed(attempt: Int, output: String)
+        case recovered
+        case gaveUp(attempts: Int)
+        case jobStuck(job: String)
+    }
 
-struct WatchdogAlert: Sendable, Identifiable {
-    var id: UUID = UUID()
-    var timestamp: Date
-    var kind: WatchdogAlertKind
-    var instanceID: String?
-    var displayName: String
-    var detail: String
+    var id = UUID()
+    var date = Date()
+    var kind: Kind
+    var name: String
 }
 
 struct QueueHang: Sendable {
@@ -199,58 +198,4 @@ struct PowerSnapshot: Sendable {
 struct ShellResult: Sendable {
     var status: Int32
     var output: String
-}
-
-struct AIHealthReport: Sendable {
-    var status: String
-    var detail: String
-}
-
-struct RunnerFormFields {
-    var displayName: String
-    var owner: String
-    var repo: String
-    var runnerName: String
-    var runnerPath: String
-    var labels: String
-}
-
-@MainActor
-final class RunnerFormController: NSObject {
-    var accepted = false
-    weak var window: NSWindow?
-
-    @objc func accept() {
-        accepted = true
-        NSApp.stopModal()
-        window?.close()
-    }
-
-    @objc func cancel() {
-        accepted = false
-        NSApp.stopModal()
-        window?.close()
-    }
-}
-
-final class RunActionRef: NSObject {
-    let runnerID: String
-    let runID: Int64
-    let url: String
-
-    init(runnerID: String, runID: Int64, url: String) {
-        self.runnerID = runnerID
-        self.runID = runID
-        self.url = url
-    }
-}
-
-final class RunActionButton: NSButton {
-    var actionRef: RunActionRef?
-}
-
-final class FlippedView: NSView {
-    override var isFlipped: Bool {
-        true
-    }
 }

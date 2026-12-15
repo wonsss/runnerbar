@@ -9,6 +9,8 @@ struct RunnerBarConfig: Codable, Sendable {
     var slackWebhookURL: String?
     var watchdog: WatchdogConfig?
     var diskWarnThresholdPercent: Int?
+    /// Runners on this Mac the user does not want in RunnerBar; they are not offered again.
+    var hiddenRunnerPaths: [String]?
 
     // When the config is edited by hand or by scripts, missing optional keys
     // must not fail the whole decode and fall back to defaultConfig — fill
@@ -23,6 +25,7 @@ struct RunnerBarConfig: Codable, Sendable {
         slackWebhookURL = try c.decodeIfPresent(String.self, forKey: .slackWebhookURL)
         watchdog = try c.decodeIfPresent(WatchdogConfig.self, forKey: .watchdog)
         diskWarnThresholdPercent = try c.decodeIfPresent(Int.self, forKey: .diskWarnThresholdPercent)
+        hiddenRunnerPaths = try c.decodeIfPresent([String].self, forKey: .hiddenRunnerPaths)
     }
 
     init(

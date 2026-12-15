@@ -46,7 +46,7 @@ To try the app without touching your own setup, point it at another config:
   through `Shell.quote` first.
 - `do shell script ... with administrator privileges` may only wrap constant
   strings — never user input.
-- Keep user-facing strings in `Localization.swift` for both `en` and `ko`.
+- Write user-facing strings as `L("한국어", "English")`, in both languages.
 - Comments and identifiers are in English.
 - No new third-party dependencies without prior discussion — the project is
   intentionally dependency-free.
@@ -56,7 +56,7 @@ To try the app without touching your own setup, point it at another config:
 - Conventional-ish commit subjects (`feat:`, `fix:`, `chore:`…) are welcome
   but not enforced.
 - Keep PRs small and self-describing: what changed, why, and how you tested
-  it (a screenshot of the dashboard/menu helps for UI changes).
+  it (a screenshot of the panel or window helps for UI changes).
 
 ## Security
 

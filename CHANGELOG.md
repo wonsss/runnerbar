@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- New interface: a menu bar panel with running jobs and problems, one window
+  for runners, this Mac and the recovery log, and one settings window. It
+  replaces the nested menu and the card dashboard.
+- Add runner form that lists your repositories and needs nothing else.
+- Recent jobs show their result and how long they took.
 - Per-runner **Auto-recover** switch (`autoRecover`).
 - Runners set up in `~/actions-runners` but missing from the config are offered
   for adding. Entries whose runner is no longer on this Mac or on GitHub say so.
@@ -29,6 +34,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Scaling up a `gui` runner installed the new replicas as services.
 - RunnerBar froze when a command printed more than 64 KB.
 - CI looked for warnings in a cached build, so it never found any.
+- Free disk space was measured against the system volume only, so a nearly full
+  disk looked almost empty and the warning never appeared.
+- `swift run RunnerBar` crashed at launch.
 - Recent events were empty for `gui` runners and showed UTC times.
 
 ### Changed

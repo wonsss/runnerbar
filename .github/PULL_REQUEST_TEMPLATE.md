@@ -5,7 +5,7 @@
 ## How tested
 
 - [ ] `swift build -c release` with no warnings
-- [ ] Manually verified in the menu bar app / dashboard (screenshot helps)
+- [ ] Manually verified in the menu bar panel / window (screenshot helps)
 - [ ] No user input reaches a shell string without `Shell.quote`
 
 ## Notes

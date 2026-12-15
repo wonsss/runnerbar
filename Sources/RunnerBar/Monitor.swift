@@ -66,7 +66,7 @@ final class RunnerMonitor: @unchecked Sendable {
             power: powerState(),
             health: machineHealth(),
             hangs: hangs,
-            found: RunnerDiscovery.find(known: config.runners)
+            found: RunnerDiscovery.find(known: config.runners).filter { !(config.hiddenRunnerPaths ?? []).contains($0.runnerPath) }
         )
     }
 
@@ -314,19 +314,11 @@ final class RunnerMonitor: @unchecked Sendable {
 
     func machineHealth() -> MachineHealth {
         var disk: (free: Double?, total: Double?, percent: Double?) = (nil, nil, nil)
-        let df = Shell.run(["df", "-k", "/"], timeout: Self.readTimeout)
-        if df.status == 0 {
-            let lines = df.output.split(separator: "\n").map(String.init)
-            if lines.count >= 2 {
-                let parts = lines[1].split(whereSeparator: { $0.isWhitespace }).map(String.init)
-                if parts.count >= 4, let used1k = Double(parts[2]), let avail1k = Double(parts[3]) {
-                    let total = used1k + avail1k
-                    let freeGB = avail1k / 1024.0 / 1024.0
-                    let totalGB = total / 1024.0 / 1024.0
-                    let pct = total > 0 ? (avail1k / total) * 100.0 : 0
-                    disk = (freeGB, totalGB, pct)
-                }
-            }
+        // Not `df /`: that is the read-only system volume, so its "used" leaves out all user data.
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        if let volume = try? home.resourceValues(forKeys: [.volumeTotalCapacityKey, .volumeAvailableCapacityKey]),
+           let total = volume.volumeTotalCapacity, let free = volume.volumeAvailableCapacity, total > 0 {
+            disk = (Double(free) / 1e9, Double(total) / 1e9, Double(free) / Double(total) * 100)
         }
 
         let colimaInstalled = Shell.run(["which", "colima"], timeout: Self.readTimeout).status == 0
@@ -465,6 +457,7 @@ final class RunnerMonitor: @unchecked Sendable {
         }
     }
 
+    /// Oldest first.
     private func recentEvents(for instance: RunnerInstance) -> [RunnerLogEvent] {
         let path = instance.isGUI ? GUIRunnerSupervisor.logPath(for: instance.runnerPath) : serviceStdoutLogPath(at: instance.runnerPath)
         guard let logPath = path else {
@@ -476,7 +469,7 @@ final class RunnerMonitor: @unchecked Sendable {
             .split(separator: "\n")
             .map(String.init)
             .compactMap(parseRunnerEvent)
-        return Array(events.suffix(8).reversed())
+        return Array(events.suffix(24))
     }
 
     private func parseRunnerEvent(_ line: String) -> RunnerLogEvent? {
