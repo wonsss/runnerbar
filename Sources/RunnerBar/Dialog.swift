@@ -15,6 +15,20 @@ enum Dialog {
         return run(alert)
     }
 
+    /// Like `confirm`, with a milder second choice. Returns the index of the chosen action.
+    static func confirm(_ title: String, _ detail: String, actions: (String, String)) -> Int? {
+        let alert = make(title, detail, .warning, [actions.0, actions.1, L("취소", "Cancel")])
+        alert.buttons[0].hasDestructiveAction = true
+        alert.buttons[0].keyEquivalent = ""
+        alert.buttons[2].keyEquivalent = "\u{1b}"
+        NSApp.activate()
+        switch alert.runModal() {
+        case .alertFirstButtonReturn: return 0
+        case .alertSecondButtonReturn: return 1
+        default: return nil
+        }
+    }
+
     static func number(_ title: String, _ detail: String, value: Int, range: ClosedRange<Int>, action: String) -> Int? {
         let field = NSTextField(string: String(value))
         field.alignment = .right

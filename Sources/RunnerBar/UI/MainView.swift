@@ -136,7 +136,7 @@ struct MainView: View {
                 }
                 Spacer()
                 if g.state == .notRegistered {
-                    Button(L("목록에서 제거", "Remove from list")) { actions.remove(g.id) }
+                    Button(L("제거…", "Remove…")) { actions.remove(g.id) }
                 } else {
                     if g.state == .stopped {
                         Button(L("시작", "Start")) { actions.start(g.id) }.buttonStyle(.borderedProminent)

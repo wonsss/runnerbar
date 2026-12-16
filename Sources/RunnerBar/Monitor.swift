@@ -185,7 +185,7 @@ final class RunnerMonitor: @unchecked Sendable {
         Shell.run(["gh", "api", "-X", "POST", "repos/\(owner)/\(repo)/actions/runs/\(runID)/cancel"])
     }
 
-    // MARK: - Registration / Removal
+    // MARK: - Registration
 
     func registerInstance(_ instance: RunnerInstance) -> ShellResult {
         let owner = Shell.quote(instance.owner)
@@ -274,40 +274,6 @@ final class RunnerMonitor: @unchecked Sendable {
         let result = Shell.runScript(script)
         guard result.status == 0, instance.isGUI else { return result }
         return guiSupervisor.start(instance)
-    }
-
-    func removeInstance(_ instance: RunnerInstance) -> ShellResult {
-        if instance.isGUI {
-            let stopped = guiSupervisor.stop(instance)
-            guard stopped.status == 0 else { return stopped }
-        }
-        let owner = Shell.quote(instance.owner)
-        let repo = Shell.quote(instance.repo)
-        let runnerPath = Shell.quote(instance.runnerPath)
-
-        let script = """
-        set -euo pipefail
-
-        OWNER=\(owner)
-        REPO=\(repo)
-        RUNNER_DIR=\(runnerPath)
-
-        cd "$RUNNER_DIR"
-
-        if [ -x ./svc.sh ]; then
-          ./svc.sh stop || true
-          ./svc.sh uninstall || true
-        fi
-
-        if [ -f .runner ]; then
-          TOKEN="$(gh api -X POST "repos/$OWNER/$REPO/actions/runners/remove-token" --jq .token)"
-          ./config.sh remove --unattended --token "$TOKEN" || true
-        fi
-
-        echo "Instance removed."
-        """
-
-        return Shell.runScript(script)
     }
 
     // MARK: - Machine Health

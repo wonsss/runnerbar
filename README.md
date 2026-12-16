@@ -134,6 +134,17 @@ Runners found in `~/actions-runners` that have no entry yet are offered with an
 **Add** button; right-click one in the window to hide it. For a runner installed
 elsewhere, use **Add runner → Add an installed runner…** and pick its folder.
 
+To take a runner away, choose **Remove runner…** in its menu:
+
+- **Remove completely** stops it, deletes its registration on GitHub, removes its
+  login service, and moves its folder to the Trash. Replicas are removed
+  together. If GitHub cannot be reached, the folder stays so you can try again,
+  or you can remove the runner from this Mac only.
+- **Remove from list only** makes RunnerBar stop watching it and changes nothing
+  else.
+
+Lowering the runner count removes the extra replicas completely.
+
 **Settings** (the gear) covers language, refresh interval, disk warning,
 auto-recovery, Slack webhook, and the AI provider.
 

@@ -6,6 +6,8 @@ enum RunnerFiles {
         var name: String
         var owner: String
         var repo: String
+        /// GitHub's ID for this registration.
+        var id: Int?
     }
 
     static func registration(at path: String) -> Registration? {
@@ -17,7 +19,7 @@ enum RunnerFiles {
         else { return nil }
         let parts = URL(string: gitHubURL)?.pathComponents.filter { $0 != "/" } ?? []
         guard parts.count == 2 else { return nil } // organization runners are not supported
-        return Registration(name: name, owner: parts[0], repo: parts[1])
+        return Registration(name: name, owner: parts[0], repo: parts[1], id: json["agentId"] as? Int)
     }
 
     static func isConfigured(at path: String) -> Bool {
