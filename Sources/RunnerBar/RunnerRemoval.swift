@@ -43,6 +43,16 @@ struct RunnerRemoval: Sendable {
         }
     }
 
+    /// True when every folder of `runner` also belongs to another entry, so removing its
+    /// files would take away a runner that entry still manages.
+    static func isDuplicate(_ runner: RunnerConfig, among runners: [RunnerConfig]) -> Bool {
+        func folders(_ runner: RunnerConfig) -> [String] {
+            runner.instances().map { URL(fileURLWithPath: $0.runnerPath).resolvingSymlinksInPath().path }
+        }
+        let others = Set(runners.filter { $0.id != runner.id }.flatMap(folders))
+        return folders(runner).allSatisfy(others.contains)
+    }
+
     /// The path comes from a config file people edit by hand, so look before moving it.
     func reasonToKeepFolder(_ path: String) -> String? {
         let files = FileManager.default

@@ -229,6 +229,15 @@ final class AppModel {
         let instances = runner.instances()
         let present = instances.filter { FileManager.default.fileExists(atPath: $0.runnerPath) }
         guard !present.isEmpty else { return removeFromList(runner) }
+        guard !RunnerRemoval.isDuplicate(runner, among: config.runners) else {
+            if Dialog.confirm(
+                L("\(runner.displayName) 항목을 목록에서 제거할까요?", "Remove the \(runner.displayName) entry from the list?"),
+                L("다른 항목이 같은 러너 폴더를 쓰고 있어요. 이 항목만 목록에서 빠지고, 러너와 파일, GitHub 등록은 그대로예요.",
+                  "Another entry uses the same runner folder. Only this entry leaves the list; the runner, its files and its GitHub registration stay."),
+                action: L("제거", "Remove")
+            ) { removeFromList(runner) }
+            return
+        }
 
         let registered = present.contains { RunnerFiles.isConfigured(at: $0.runnerPath) }
         let folders = present.map { ($0.runnerPath as NSString).abbreviatingWithTildeInPath }.joined(separator: "\n")

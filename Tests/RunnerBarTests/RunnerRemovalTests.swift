@@ -119,4 +119,13 @@ import Testing
         #expect(log.gitHub.isEmpty)
         #expect(log.trashed.isEmpty)
     }
+
+    @Test func findsAnEntryThatOnlyRepeatsAnother() {
+        let group = runner(id: "app", path: root.path + "/runners/app", replicas: 3)
+        let repeated = runner(id: "app-2", path: root.path + "/runners/app-2")
+        let all = [group, repeated]
+        #expect(RunnerRemoval.isDuplicate(repeated, among: all))
+        #expect(!RunnerRemoval.isDuplicate(group, among: all))
+        #expect(!RunnerRemoval.isDuplicate(repeated, among: [repeated]))
+    }
 }

@@ -16,7 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Recent jobs show their result and how long they took.
 - **Remove completely**: stops a runner, deletes its GitHub registration and
   login service, and moves its folder to the Trash in one step. Lowering the
-  runner count does the same for the extra replicas.
+  runner count does the same for the extra replicas. An entry
+  that only repeats another one's folder is taken off the list and nothing else.
 - Per-runner **Auto-recover** switch (`autoRecover`).
 - Runners set up in `~/actions-runners` but missing from the config are offered
   for adding. Entries whose runner is no longer on this Mac or on GitHub say so.
