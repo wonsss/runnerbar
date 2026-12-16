@@ -226,21 +226,104 @@ final class AppModel {
 
     func remove(_ id: String) {
         guard let runner = config.runners.first(where: { $0.id == id }) else { return }
-        let present = runner.instances().filter { RunnerFiles.isConfigured(at: $0.runnerPath) }
-        if !present.isEmpty {
-            guard Dialog.confirm(
-                L("\(runner.displayName) 러너를 목록에서 제거할까요?", "Remove \(runner.displayName) from the list?"),
-                L("RunnerBar가 더 이상 지켜보지 않을 뿐, 러너는 계속 돌고 GitHub 등록과 파일도 그대로예요.",
-                  "RunnerBar stops watching it. The runner keeps running, and its GitHub registration and files stay."),
-                action: L("제거", "Remove")
-            ) else { return }
+        let instances = runner.instances()
+        let present = instances.filter { FileManager.default.fileExists(atPath: $0.runnerPath) }
+        guard !present.isEmpty else { return removeFromList(runner) }
+
+        let registered = present.contains { RunnerFiles.isConfigured(at: $0.runnerPath) }
+        let folders = present.map { ($0.runnerPath as NSString).abbreviatingWithTildeInPath }.joined(separator: "\n")
+        let everything = registered
+            ? L("완전히 제거하면 러너를 중지하고, GitHub 등록을 해제하고, 러너 폴더를 휴지통으로 옮겨요.",
+                "Removing it completely stops the runner, deletes its registration on GitHub, and moves its folder to the Trash.")
+            : L("완전히 제거하면 러너 폴더를 휴지통으로 옮겨요. 이 맥에 등록 정보가 없어서 GitHub은 건드리지 않아요.",
+                "Removing it completely moves its folder to the Trash. Nothing changes on GitHub, because this Mac holds no registration.")
+        let listOnly = L("목록에서만 제거하면 RunnerBar가 지켜보지 않을 뿐, 나머지는 그대로예요.",
+                         "Removing it from the list only means RunnerBar stops watching it. Everything else stays.")
+        let choice = Dialog.confirm(
+            L("\(runner.displayName) 러너를 제거할까요?", "Remove \(runner.displayName)?"),
+            "\(everything)\n\n\(folders)\n\n\(listOnly)",
+            actions: (L("완전히 제거", "Remove completely"), L("목록에서만 제거", "Remove from list only"))
+        )
+        switch choice {
+        case 0: removeInstances(of: runner, downTo: 0)
+        case 1: removeFromList(runner, hiding: registered)
+        default: break
         }
+    }
+
+    private func removeFromList(_ runner: RunnerConfig, hiding: Bool = false) {
         watchdog.reset(runner.instances())
         update { config in
-            config.runners.removeAll { $0.id == id }
-            if !present.isEmpty { config.hiddenRunnerPaths = (config.hiddenRunnerPaths ?? []) + [runner.runnerPath] }
+            config.runners.removeAll { $0.id == runner.id }
+            if hiding { config.hiddenRunnerPaths = (config.hiddenRunnerPaths ?? []) + [runner.runnerPath] }
         }
         refresh(force: true)
+    }
+
+    /// Removes runners from GitHub and this Mac until `target` are left.
+    private func removeInstances(of runner: RunnerConfig, downTo target: Int) {
+        let removed = Array(runner.instances().dropFirst(target))
+        let ids = Set(removed.map(\.instanceID))
+        let reasons = removed.filter { FileManager.default.fileExists(atPath: $0.runnerPath) }
+            .compactMap { RunnerRemoval().reasonToKeepFolder($0.runnerPath) }
+        guard reasons.isEmpty else {
+            return Dialog.error(
+                L("폴더를 지우면 안 될 것 같아 멈췄어요", "Stopped, because this folder may hold something else"),
+                reasons.joined(separator: "\n") + "\n\n" + L("아무것도 바꾸지 않았어요.", "Nothing was changed.")
+            )
+        }
+        guard mayInterrupt(ids) else { return }
+        // If the removal stops halfway, the watchdog must not bring the runner back.
+        if target == 0 {
+            guard update({ config in
+                for index in config.runners.indices where config.runners[index].id == runner.id { config.runners[index].userStopped = true }
+            }) else { return }
+        }
+        watchdog.reset(removed)
+        changing.formUnion(ids)
+        rebuild()
+        Task {
+            // Last one first, so a failure leaves no gap in the numbering.
+            var count = runner.instanceCount
+            var failure: String?
+            var unregister = true
+            for instance in removed.reversed() {
+                var result = await removeInstance(instance, unregister: unregister)
+                if case .stillOnGitHub(let reason) = result, askToRemoveFromThisMacOnly(instance, reason) {
+                    unregister = false
+                    result = await removeInstance(instance, unregister: false)
+                }
+                if let result {
+                    if case .notRemoved(let reason) = result { failure = "\(instance.runnerName): \(reason.suffix(400))" }
+                    break
+                }
+                count = instance.index - 1
+            }
+            changing.subtract(ids)
+            if count == 0 { removeFromList(runner) } else { finishScaling(runner, count: count) }
+            if let failure { Dialog.error(L("러너를 다 제거하지 못했어요", "Couldn't finish removing the runner"), failure) }
+        }
+    }
+
+    private func removeInstance(_ instance: RunnerInstance, unregister: Bool) async -> RunnerRemoval.Failure? {
+        await inBackground {
+            do {
+                try RunnerRemoval().remove(instance, unregister: unregister)
+                return nil
+            } catch {
+                return error as? RunnerRemoval.Failure ?? .notRemoved(error.localizedDescription)
+            }
+        }
+    }
+
+    private func askToRemoveFromThisMacOnly(_ instance: RunnerInstance, _ reason: String) -> Bool {
+        Dialog.confirm(
+            L("GitHub 등록을 해제하지 못했어요", "Couldn't delete the registration on GitHub"),
+            L("\(instance.runnerName) 러너는 중지했고 파일은 그대로예요. 이 맥에서만 제거하면 GitHub에는 오프라인 러너로 남고, 나중에 저장소 설정에서 지울 수 있어요.",
+              "\(instance.runnerName) is stopped and its files are still here. If you remove it from this Mac only, GitHub keeps listing it as offline until you delete it in the repository settings.")
+                + "\n\n\(reason.suffix(400))",
+            action: L("이 맥에서만 제거", "Remove from this Mac only")
+        )
     }
 
     func addFound(_ path: String) {
@@ -332,8 +415,8 @@ final class AppModel {
         let current = runner.instanceCount
         guard let target = Dialog.number(
             L("러너 개수 바꾸기", "Change runner count"),
-            L("\(runner.displayName)에서 동시에 실행할 작업 수예요. 늘리면 GitHub에 새로 등록하고, 줄이면 뒤 번호부터 등록을 해제해요.",
-              "How many jobs \(runner.displayName) can run at once. More runners are registered on GitHub; fewer are unregistered, highest number first."),
+            L("\(runner.displayName)에서 동시에 실행할 작업 수예요. 늘리면 GitHub에 새로 등록하고, 줄이면 뒤 번호부터 등록을 해제하고 폴더를 휴지통으로 옮겨요.",
+              "How many jobs \(runner.displayName) can run at once. More runners are registered on GitHub; removing starts with the highest number, deletes its registration and moves its folder to the Trash."),
             value: current, range: 1...16, action: L("바꾸기", "Change")
         ), target != current else { return }
 
@@ -347,32 +430,11 @@ final class AppModel {
                 for instance in added.prefix(done) { startedByHand[instance.instanceID] = Date() }
             }
         } else {
-            let removed = Array(runner.instances().dropFirst(target))
-            let ids = Set(removed.map(\.instanceID))
-            guard mayInterrupt(ids) else { return }
-            watchdog.reset(removed)
-            changing.formUnion(ids)
-            rebuild()
-            let monitor = monitor
-            Task {
-                // Last one first, so a failure leaves no gap in the numbering.
-                var count = current
-                var failure: String?
-                for instance in removed.reversed() {
-                    let result = await inBackground { monitor.removeInstance(instance) }
-                    guard result.status == 0 else {
-                        failure = "\(instance.runnerName): \(result.output.suffix(400))"
-                        break
-                    }
-                    count = instance.index - 1
-                }
-                changing.subtract(ids)
-                finishScaling(runner, count: count, failure: failure)
-            }
+            removeInstances(of: runner, downTo: target)
         }
     }
 
-    private func finishScaling(_ runner: RunnerConfig, count: Int, failure: String?) {
+    private func finishScaling(_ runner: RunnerConfig, count: Int, failure: String? = nil) {
         // Keep the ones that did register, or they would run unmanaged.
         if count != runner.instanceCount { updateRunner(runner.id) { $0.replicas = count } }
         refresh(force: true)

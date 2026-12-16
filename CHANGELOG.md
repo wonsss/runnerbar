@@ -14,6 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   replaces the nested menu and the card dashboard.
 - Add runner form that lists your repositories and needs nothing else.
 - Recent jobs show their result and how long they took.
+- **Remove completely**: stops a runner, deletes its GitHub registration and
+  login service, and moves its folder to the Trash in one step. Lowering the
+  runner count does the same for the extra replicas.
 - Per-runner **Auto-recover** switch (`autoRecover`).
 - Runners set up in `~/actions-runners` but missing from the config are offered
   for adding. Entries whose runner is no longer on this Mac or on GitHub say so.
@@ -30,6 +33,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Clean Up could delete files of a `gui` runner in the middle of a job.
 - A typo in the config file opened an empty config, and the next save erased
   the runner list. In-app saves also overwrote edits made by scripts.
+- Lowering the runner count reported success even when GitHub kept the
+  registration.
 - Stopping or restarting a `gui` runner left its listener running.
 - Scaling up a `gui` runner installed the new replicas as services.
 - RunnerBar froze when a command printed more than 64 KB.

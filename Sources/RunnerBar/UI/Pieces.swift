@@ -94,7 +94,7 @@ struct GroupMenu: View {
     var actions: Actions
     var body: some View {
         if group.state == .notRegistered {
-            Button(L("목록에서 제거", "Remove from list")) { actions.remove(group.id) }
+            Button(L("제거…", "Remove…")) { actions.remove(group.id) }
         } else {
             Button(L("시작", "Start")) { actions.start(group.id) }
             Button(L("중지", "Stop")) { actions.stop(group.id) }
@@ -104,7 +104,7 @@ struct GroupMenu: View {
             Button(L("로그 폴더 열기", "Open log folder")) { actions.openLogs(group.id) }
             Button(L("GitHub 러너 설정 열기", "Open runner settings on GitHub")) { actions.openGitHub(group.id) }
             Divider()
-            Button(L("목록에서 제거…", "Remove from list…")) { actions.remove(group.id) }
+            Button(L("러너 제거…", "Remove runner…")) { actions.remove(group.id) }
         }
     }
 }
